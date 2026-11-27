@@ -50,6 +50,7 @@ usage: python -m peppol_py send [-h] --document DOCUMENT --service-provider SERV
                                      [--keyfile KEYFILE] [--password PASSWORD] [--certfile CERTFILE]
                                      [--unwrap-sbh | --no-unwrap-sbh]
                                      [--test | --no-test]
+                                     [--mls-type {ALWAYS_SEND,FAILURE_ONLY}] [--mls-to MLS_TO]
 
 options:
   -h, --help            show this help message and exit
@@ -66,6 +67,9 @@ options:
   --service-provider SERVICE_PROVIDER
                         Service provider ID
   --test, --no-test     Use test SMP server, defaults to production
+  --mls-type {ALWAYS_SEND,FAILURE_ONLY}
+                        Request MLS responses: ALWAYS_SEND (positive and negative) or FAILURE_ONLY (rejections only)
+  --mls-to MLS_TO       SPIS participant id to send MLS responses to: 0242:<Main ID> or 0242:<Main ID>-MLS[.<suffix>]
 
 > python -m peppol_py validate --help
 usage: python -m peppol_py validate [-h] --document DOCUMENT 

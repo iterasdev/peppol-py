@@ -181,3 +181,23 @@ def test_transaction_statistics_per_sp_dt_pr(aggr_stats):
 
     assert per_sp_dt_pr[INVOICE_TYPE].findtext('{*}Outgoing') == '3'
     assert per_sp_dt_pr[CREDIT_NOTE_TYPE].findtext('{*}Outgoing') == '1'
+
+
+def test_send_statistics_passes_mls_options_and_returns_send_results(aggr_stats):
+    from unittest.mock import patch
+    from peppol_py.statistics import send_peppol_statistics
+
+    send_results = [{'sbdh_instance_identifier': 'eusr-id'}, {'sbdh_instance_identifier': 'tsr-id'}]
+    with patch('peppol_py.statistics.generate_common_name', return_value=SENDER_COMMON_NAME), \
+         patch('peppol_py.statistics.send_peppol_document', side_effect=send_results) as send:
+        results = send_peppol_statistics(
+            aggr_stats, {'id': 'PDK000592', 'type': 'DK:P', 'country': 'DK'},
+            'xmlsec1', 'key.pem', '', 'cert.pem', test_environment=True,
+            mls_type='ALWAYS_SEND', mls_to='0242:000592-MLS.reporting',
+        )
+
+    assert results == send_results
+    assert send.call_count == 2
+    for call in send.call_args_list:
+        assert call.kwargs['mls_type'] == 'ALWAYS_SEND'
+        assert call.kwargs['mls_to'] == '0242:000592-MLS.reporting'

@@ -36,6 +36,9 @@ def main():
     parser_send.add_argument('--unwrap-sbh', action=argparse.BooleanOptionalAction,
                              help="Unwrap standard business header already present in document. Useful for testbed.")
     parser_send.add_argument('--test', action=argparse.BooleanOptionalAction, help="Use test SMP server, defaults to production")
+    parser_send.add_argument('--mls-type', choices=['ALWAYS_SEND', 'FAILURE_ONLY'],
+                             help="Request MLS responses: ALWAYS_SEND (positive and negative) or FAILURE_ONLY (rejections only)")
+    parser_send.add_argument('--mls-to', help="SPIS participant id to send MLS responses to: 0242:<Main ID> or 0242:<Main ID>-MLS[.<suffix>]")
 
     parser_validate = subparsers.add_parser('validate', help='Validate a Peppol document')
     parser_validate.add_argument('--document', help="The path of the document to validate", required=True)
@@ -64,7 +67,8 @@ def main():
             stats = send_peppol_document(document_content,
                                          parsed_args.xmlsec_path, parsed_args.keyfile,
                                          keyfile_password=parsed_args.password, certfile=parsed_args.certfile,
-                                         test_environment=parsed_args.test, document_type_version='2.1')
+                                         test_environment=parsed_args.test, document_type_version='2.1',
+                                         mls_type=parsed_args.mls_type, mls_to=parsed_args.mls_to)
             print(stats)
         except SendPeppolError as ex:
             print(f"Failed with: {ex.code} {ex}")

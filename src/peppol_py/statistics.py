@@ -223,7 +223,9 @@ def send_peppol_statistics(
     password: str,
     certfile: str,
     test_environment: bool,
-    receiver_id: str='9925:BE0848934496'
+    receiver_id: str='9925:BE0848934496',
+    mls_type: str=None,
+    mls_to: str=None,
 ) -> List[dict]:
     """
     Send peppol statistics to the required reporting endpoint.
@@ -262,6 +264,10 @@ def send_peppol_statistics(
     ``test_environment`` (bool): use test SML servers?
 
     ``receiver_id`` (str): Receiver participant, defaults to the OpenPeppol organization
+
+    ``mls_type``, ``mls_to``: see ``send_peppol_document``. The Peppol Reporting AP answers reports with MLS messages.
+
+    Returns the ``send_peppol_document`` result for each report, including the ids needed to match an MLS.
     """
     sender_common_name = generate_common_name(certfile)
     end_user_xml = render_peppol_end_user_statistics_xml(aggr_stats, sender_common_name)
@@ -283,6 +289,7 @@ def send_peppol_statistics(
             results.append(
                 send_peppol_document(
                     xml, xmlsec_path, keyfile, password, certfile, sender_id=sender_id, receiver_id=receiver_id, sender_country=our_endpoint['country'], test_environment=test_environment, timeout=20,
+                    mls_type=mls_type, mls_to=mls_to,
                 )
             )
         except SendPeppolError as ex:

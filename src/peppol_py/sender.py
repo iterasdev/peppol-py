@@ -1,4 +1,6 @@
 import datetime
+import re
+import uuid
 from pathlib import Path
 
 from lxml import etree
@@ -8,6 +10,17 @@ from .smp import get_service_info_for_participant_from_smp
 from .exception import make_sendpeppol_error
 from .as4_sender import get_headers_and_body_for_posting_as4_document
 from .as4_sender import post_edelivery_as4_document
+from .as4 import generate_as4_message_id
+
+MLS_TYPES = ('ALWAYS_SEND', 'FAILURE_ONLY')
+# Participant identifier scheme for Peppol Service Provider IDs (SPIS)
+SPIS_SCHEME = '0242'
+# Allowed MLS receivers (SPOG on MLS 1.0.0 section 4.1.1): the SPIS Main ID (6 digits), optionally with
+# the Use Case ID "MLS" and a Service Provider Suffix (3-24 chars, SPIS 3.3), e.g. 0242:987654-MLS.svc99.
+# Compared case-insensitively as in MLS 1.1.0.
+MLS_TO_PATTERN = re.compile(SPIS_SCHEME + r':(?P<main_id>[0-9]{6})(-MLS(\.\S{3,24})?)?', re.IGNORECASE)
+# Peppol AP certificate CN, the Seat ID, e.g. PDK000592. The last 6 digits are the SPIS Main ID.
+SEAT_ID_PATTERN = re.compile(r'P[A-Z]{2}(?P<main_id>[0-9]{6})')
 
 def split_tag(element):
     ns, tag = element.tag.lstrip('{').split('}')
@@ -21,14 +34,57 @@ def get_document_type_from_ubl(ubl, document_type_version=None):
 
     return root_ns + '::' + root_tag + '##' + ubl.findtext('./{*}CustomizationID') + '::' + document_type_version
 
-def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id):
+def validate_mls_options(mls_type, mls_to):
+    """Raise ValueError if the MLS options are not valid according to the Peppol MLS specification."""
+    if mls_type is not None and mls_type not in MLS_TYPES:
+        raise ValueError(f"mls_type must be one of {MLS_TYPES}, got {mls_type!r}")
+
+    if mls_to is not None and not MLS_TO_PATTERN.fullmatch(mls_to):
+        raise ValueError(f"mls_to must be {SPIS_SCHEME}:<Main ID> or {SPIS_SCHEME}:<Main ID>-MLS[.<suffix>], got {mls_to!r}")
+
+def validate_mls_to_matches_service_provider(mls_to, service_provider_id):
+    """C3 ignores an MLS_TO that does not belong to the sending Service Provider (SPOG on MLS 5.1),
+    so raise ValueError rather than silently losing the MLS routing."""
+    if mls_to is None:
+        return
+
+    seat_id = SEAT_ID_PATTERN.fullmatch(service_provider_id or '')
+    if seat_id is None:
+        return
+
+    main_id = MLS_TO_PATTERN.fullmatch(mls_to)['main_id']
+    if main_id != seat_id['main_id']:
+        raise ValueError(f"mls_to {mls_to!r} must use the Main ID {seat_id['main_id']} of the sending certificate {service_provider_id}")
+
+def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id,
+                                                         instance_identifier=None, mls_type=None, mls_to=None):
+    """Wrap the UBL document in a Peppol SBDH.
+
+    ``instance_identifier`` is the unique SBDH InstanceIdentifier. A UUID is generated if not specified.
+    An incoming MLS references the original document with this value.
+
+    ``mls_type`` optionally adds an MLS_TYPE scope: ``ALWAYS_SEND`` or ``FAILURE_ONLY``.
+
+    ``mls_to`` optionally adds an MLS_TO scope: the SPIS participant id (``0242:...``) that MLS messages
+    should be sent to. Must start with the sending Service Provider's Main ID.
+    """
+    validate_mls_options(mls_type, mls_to)
+
     E = ElementMaker(nsmap={})
 
-    unique_id = utc_timestamp.replace(':', '')
+    if instance_identifier is None:
+        instance_identifier = str(uuid.uuid4())
 
-    id_element = ubl.find('./{*}ID')
-    if id_element is not None:
-        unique_id = id_element.text + '-' + unique_id
+    mls_scopes = []
+    if mls_to is not None:
+        mls_scopes.append(E("Scope",
+                            E("Type", "MLS_TO"),
+                            E("InstanceIdentifier", mls_to),
+                            E("Identifier", "iso6523-actorid-upis")))
+    if mls_type is not None:
+        mls_scopes.append(E("Scope",
+                            E("Type", "MLS_TYPE"),
+                            E("InstanceIdentifier", mls_type)))
 
     root_ns, root_tag = split_tag(ubl)
 
@@ -43,7 +99,7 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
           E("DocumentIdentification",
             E("Standard", root_ns),
             E("TypeVersion", document_type_version),
-            E("InstanceIdentifier", unique_id),
+            E("InstanceIdentifier", instance_identifier),
             E("Type", root_tag),
             E("CreationDateAndTime", utc_timestamp)
             ),
@@ -62,6 +118,7 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
               E("Type", "COUNTRY_C1"),
               E("InstanceIdentifier", sender_country),
               ),
+            *mls_scopes,
             )
           )
 
@@ -121,6 +178,8 @@ def send_peppol_document(
     timeout: int=20,
     dryrun: bool=False,
     user_agent: str="peppol-py",
+    mls_type: str=None,
+    mls_to: str=None,
 ) -> dict:
     """
     Send a peppol document. Returned is a dictionary of information you need to record to later send reports to Peppol.
@@ -152,7 +211,23 @@ def send_peppol_document(
                        Return value will be a tuple of ``body, header, stats``.
 
     ``user_agent`` (str): Specify to replace the default user agent (peppol-py) sent on HTTP connections.
+
+    ``mls_type`` (str): optional MLS_TYPE added to the SBDH. ``ALWAYS_SEND`` requests positive MLS responses (AP/AB)
+                        as well as rejections (RE). ``FAILURE_ONLY`` requests only rejections.
+
+    ``mls_to`` (str): optional MLS_TO added to the SBDH: the SPIS participant id that MLS responses should be
+                      sent to. Must be your Main ID (``0242:000592``) or a Main ID with Use Case ID MLS
+                      (``0242:000592-MLS.customer1``), registered for MLS in an SMP.
+
+    Besides the statistics information, the returned dictionary contains what is needed to match an
+    incoming MLS to this document:
+
+    - ``sbdh_instance_identifier``: the SBDH InstanceIdentifier, referenced by the MLS.
+    - ``as4_message_id``: the AS4 MessageId.
+    - ``timestamp``: the AS4 MessageInfo/Timestamp, i.e. M1 for the MLS service level.
     """
+    validate_mls_options(mls_type, mls_to)
+
     document_xml = etree.fromstring(document_content)
     #print(etree.tostring(document_xml, pretty_print=True).decode())
 
@@ -175,7 +250,12 @@ def send_peppol_document(
 
     utc_timestamp = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).isoformat()
 
-    document_content, document_xml = wrap_ubl_in_peppol_standard_business_document_header(document_xml, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id)
+    instance_identifier = str(uuid.uuid4())
+    message_id = generate_as4_message_id()
+
+    document_content, document_xml = wrap_ubl_in_peppol_standard_business_document_header(
+        document_xml, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id,
+        instance_identifier=instance_identifier, mls_type=mls_type, mls_to=mls_to)
 
     transport_profile, endpoint_url, receiver_cert = get_service_info_for_participant_from_smp(receiver_id, document_type, test_environment=test_environment, timeout=timeout, user_agent=user_agent)
 
@@ -188,6 +268,7 @@ def send_peppol_document(
     with open(certfile, 'rb') as sender_certfile_f:
         sender_cert = sender_certfile_f.read()
     service_provider_id = get_common_name_from_certificate(sender_cert)
+    validate_mls_to_matches_service_provider(mls_to, service_provider_id)
 
     validate_certificate(receiver_cert, test_environment)
     to_party_id = get_common_name_from_certificate(receiver_cert)
@@ -200,9 +281,11 @@ def send_peppol_document(
         'transport_profile': transport_profile,
         'sender_end_user': sender_end_user,
         'sender_country': sender_country,
+        'sbdh_instance_identifier': instance_identifier,
+        'as4_message_id': message_id,
     }
 
-    body, headers = get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id)
+    body, headers = get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=message_id)
 
     if dryrun:
         return body, headers, stats

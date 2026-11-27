@@ -2,7 +2,7 @@ import uuid
 import socket
 
 from .xmlhelpers import get_element_maker
-from .constants import ENV_NS, WSSE_NS, WSU_NS
+from .constants import ENV_NS, WSSE_NS, WSU_NS, ENC_NS, DS_NS
 
 EB_NS = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/'
 STBH_NS = 'http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader'
@@ -12,7 +12,9 @@ NAMESPACES = {
     'eb': EB_NS,
     'wsu': WSU_NS,
     'wsse': WSSE_NS,
-    'stbh': STBH_NS
+    'stbh': STBH_NS,
+    'xenc': ENC_NS,
+    'ds': DS_NS
 }
 
 def generate_as4_envelope(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, service_provider_id):

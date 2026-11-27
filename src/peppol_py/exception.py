@@ -9,3 +9,11 @@ def make_sendpeppol_error(output, code, temporary=False, **kwargs):
     for k, v in kwargs.items():
         setattr(e, k, v)
     return e
+
+
+class ReceivePeppolError(Exception):
+    pass
+
+
+class InvalidAS4MessageError(ReceivePeppolError):
+    pass

@@ -1,5 +1,5 @@
 """
-Functions for WS-Security (WSSE) signing + encrypting
+Functions for WS-Security (WSSE) handling
 """
 
 import base64
@@ -13,11 +13,9 @@ import hashlib
 import gzip
 
 from .xmlhelpers import get_element_maker
-from .constants import ENV_NS, WSSE_NS, WSU_NS, WSS_BASE
+from .constants import ENV_NS, WSSE_NS, WSU_NS, WSS_BASE, ENC_NS, DS_NS
 from .exception import make_sendpeppol_error
 
-DS_NS = 'http://www.w3.org/2000/09/xmldsig#'
-ENC_NS = 'http://www.w3.org/2001/04/xmlenc#'
 ENC11_NS = 'http://www.w3.org/2009/xmlenc11#'
 WSSE11_NS = 'http://docs.oasis-open.org/wss/oasis-wss-wssecurity-secext-1.1.xsd'
 
@@ -193,6 +191,35 @@ def encrypt_as4_document(document_content, receiver_cert, xmlsec_path):
     encrypted_gzip = base64.b64decode(encrypted_gzip_b64.encode('ascii'))
 
     return cipher_value, encrypted_gzip, gzipped_document_hash
+
+def decrypt_as4_document(enc_data, keyfile, password, xmlsec_path):
+    import subprocess
+
+    cipher_xml = etree.tostring(enc_data)
+
+    # FIXME: it would be better to use the Python wrapper so we could
+    # avoid all this file mangling, but it doesn't support xmlsec 1.3
+    # yet
+    xmlsec_args = [
+        xmlsec_path, '--decrypt',
+        '--privkey-pem', keyfile,
+        '--pwd', password,
+        #'--verbose'
+        '--lax-key-search',
+        '/dev/stdin',
+    ]
+
+    xmlsec_popen = subprocess.Popen(
+        xmlsec_args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    xmlsec_output, xmlsec_errors = xmlsec_popen.communicate(input=cipher_xml, timeout=20)
+    if xmlsec_popen.returncode != 0:
+        raise make_sendpeppol_error('xmlsec: ' + xmlsec_errors.decode(), 'encryption')
+
+    return xmlsec_output
 
 ### HELPERS ###
 

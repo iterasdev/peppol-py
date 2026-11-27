@@ -25,6 +25,7 @@ dependencies = [
     "certvalidator", # tested with 0.11.1
     "saxonche", # tested with 12.9.0
     "dnspython==2.*", # tested with 2.8.0
+    "cryptography", # tested with 50.0.2
 ]
 
 

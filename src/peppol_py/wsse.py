@@ -76,14 +76,20 @@ def sign_as4_envelope_and_body(envelope, attachment_id, doc_hash, body, messagin
     body_hash = generate_xml_hash(body)
     body_id = body.get(ns("wsu", "Id"))
 
+    references = [
+        generate_digest_reference(E, ns, body_id, XML_CANONICAL_C14N, body_hash),
+        generate_digest_reference(E, ns, messaging_id, XML_CANONICAL_C14N, messaging_hash),
+    ]
+    # Signal messages (receipts, errors) have no attachment
+    if attachment_id is not None:
+        references.append(generate_digest_reference(E, ns, attachment_id, WSS_ATTACHMENT_SIGNATURE_TRANSFORM, doc_hash))
+
     signature_info = E(ns('ds', 'SignedInfo'),
                        E(ns('ds', 'CanonicalizationMethod'),
                          E(ns('ec', 'InclusiveNamespaces'), PrefixList='env'),
                          Algorithm=XML_CANONICAL_C14N),
                        E(ns('ds', 'SignatureMethod'), Algorithm=XML_RSA_SHA256),
-                       generate_digest_reference(E, ns, body_id, XML_CANONICAL_C14N, body_hash),
-                       generate_digest_reference(E, ns, messaging_id, XML_CANONICAL_C14N, messaging_hash),
-                       generate_digest_reference(E, ns, attachment_id, WSS_ATTACHMENT_SIGNATURE_TRANSFORM, doc_hash))
+                       *references)
 
     key = xmlsec.Key.from_file(keyfile, xmlsec.KeyFormat.PEM, password)
     key.load_cert_from_memory(cert, xmlsec.KeyFormat.PEM)

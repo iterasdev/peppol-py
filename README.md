@@ -146,6 +146,40 @@ stats = send_peppol_statistics(
 
 See docstring or ``help(peppol_py.send_peppol_statistics)`` on a Python console for a full parameter description.
 
+### Receive documents
+
+``handle_as4_request`` handles an incoming AS4 POST and returns the
+response to send back. It does not run a server, so it can be used
+from any web framework. It verifies the signature and the sender
+certificate, decrypts and decompresses the document, checks the SBDH
+against the AS4 headers and returns a signed receipt or AS4 error.
+
+``` python
+from flask import Flask, request
+from peppol_py import handle_as4_request, AS4Error
+
+app = Flask(__name__)
+
+def on_message(message):
+    # message.payload is the SBDH document, message.instance_identifier its SBDH id.
+    # Store it and return quickly, the receipt is sent when this returns.
+    if not is_our_participant(message.final_recipient, message.document_type):
+        raise AS4Error.not_serviced()
+    store(message)
+
+@app.post('/as4')
+def as4():
+    response = handle_as4_request(
+        request.get_data(), request.headers, keyfile, keyfile_password, certfile,
+        on_message=on_message,
+        is_duplicate=lambda message_id: already_received(message_id),
+        test_environment=True,
+    )
+    return response.body, response.status_code, response.headers
+```
+
+See docstring or ``help(peppol_py.handle_as4_request)`` on a Python console for a full parameter description.
+
 ## Background
 
 This implementation was sponsored by [iteras], one of the largest SSAS

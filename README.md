@@ -180,6 +180,32 @@ def as4():
 
 See docstring or ``help(peppol_py.handle_as4_request)`` on a Python console for a full parameter description.
 
+### Receive MLS (Message Level Status)
+
+The receiving Access Point answers documents (and statistics reports)
+with an MLS. It arrives through ``handle_as4_request`` like any other
+document and references the original by its SBDH InstanceIdentifier,
+which ``send_peppol_document`` returns as ``sbdh_instance_identifier``.
+
+``` python
+from peppol_py import is_mls, parse_received_mls
+
+def on_message(message):
+    if is_mls(message):
+        mls = parse_received_mls(message, our_common_name='PDK000592')
+        # mls.referenced_instance_identifier, mls.response_code (AP, AB or RE),
+        # mls.issues, mls.received_timestamp (M3), mls.valid, mls.errors
+        store_mls(mls)
+        return
+    ...
+```
+
+An erroneous MLS must not be rejected on the AS4 layer, so
+``parse_received_mls`` never raises on bad content: check ``mls.valid``
+and log ``mls.errors``. Only the first valid MLS for a document counts.
+
+See docstring or ``help(peppol_py.parse_received_mls)`` on a Python console for a full parameter description.
+
 ## Background
 
 This implementation was sponsored by [iteras], one of the largest SSAS

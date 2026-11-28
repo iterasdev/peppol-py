@@ -3,7 +3,10 @@
 A minimal python implementation for sending and receiving [peppol eDelivery] AS4
 documents. Most implementations are written in java such as [oxalis]
 and [phase4] and are very complex. This code base is an order of
-magnitude smaller.
+magnitude smaller. Please note that the business logic for creating, parsing, and
+validating documents, as well as robustness logic such as retries, scheduling
+statistic reports, etc. are not part of this library and need to be provided by the
+application.
 
 The implementation makes use of [xmlsec] for signing and
 encryption. Version 1.3 is needed for the rsa oaep aes128 gcm
@@ -143,14 +146,44 @@ stats = send_peppol_statistics(
 
 See docstring or ``help(peppol_py.send_peppol_statistics)`` on a Python console for a full parameter description.
 
+### Receiving messages
+
+Even when operating in a send-only environment, starting 2027 Peppol mandates the ability to receive status documents (MLS).
+This library includes a minimal Peppol AS4 receiver that you can embed in the web framework of your choice. In Django,
+it could look like this:
+
+``` python
+def as4_view(request):
+    resp = receive_as4(
+        headers=request.headers,
+        body=request.body,
+        certfile='/etc/peppol/cert.crt.pem',
+        keyfile='/etc/peppol/cert.key.pem',
+        password='cert-password',
+        xmlsec_path='/usr/bin/xmlsec1',
+        test_environment=True,
+        accept_meta_callback=lambda messaging_info: True,  # check if we accept documents for this user
+        accept_document_callback=lambda messaging_info, document: True,  # check correlation of MLS message
+    )
+    # Parse and process actual MLS message contained in `resp.received_payload`
+    # Store information contained in `resp.received_metadata` for statistics reporting and logging
+    # Also remember to store the current time for SLA monitoring mandated by Peppol
+    return HttpResponse(
+        resp.response_body,
+        headers=resp.response_headers,
+        status=resp.response_statuscode,
+    )
+```
+
 ## Background
 
 This implementation was sponsored by [iteras], one of the largest SSAS
 solutions in the nordics for managing print and digital media
-subscriptions.
+subscriptions. The extension to receiving of messages was sponsored by [pretix].
 
 [peppol eDelivery]: https://ec.europa.eu/digital-building-blocks/wikis/display/DIGITAL/eDelivery+AS4+-+1.15
 [oxalis]: https://github.com/OxalisCommunity
 [phase4]: https://github.com/phax/phase4
 [xmlsec]: https://github.com/lsh123/xmlsec
 [iteras]: https://www.iteras.dk/
+[pretix]: https://pretix.eu/

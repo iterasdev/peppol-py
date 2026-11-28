@@ -307,7 +307,7 @@ def _process_message_security(security, messaging, body, attachments: dict, keyf
 
 
 def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, xmlsec_path, test_environment,
-                       accept_callback) -> Tuple[dict, bytes, etree.Element]:
+                       accept_meta_callback, accept_document_callback) -> Tuple[dict, bytes, etree.Element]:
     headers = {k.lower(): v for k, v in headers.items()}
     soap_xml, attachments = _get_soap_and_attachments(headers, body)
 
@@ -373,7 +373,7 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
     participant is not serviced for the specific document type and process by the Access Point, it MUST generate and
     send back an ebMS Error."
     """
-    if not accept_callback(messaging_meta):
+    if not accept_meta_callback(messaging_meta):
         raise InvalidAS4MessageError("Documents of this type are not accepted for this recipient", "EBMS:0004",
                                      messaging_meta['message_id'])
 
@@ -390,8 +390,12 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
     headers including eb:Service and eb:Action to XSDs SHOULD be unique, allowing Receivers to validate XML documents
     using a specific XML schema. Note that there is no requirement that any XML schema validation is done by the AS4 MSH."
     """
+    document = list(plaintext_docs.values())[0]
+    if not accept_document_callback(messaging_meta, document):
+        raise InvalidAS4MessageError("Document content cannot be accepted",
+                                     messaging_meta['message_id'])
 
-    return messaging_meta, list(plaintext_docs.values())[0], signature_references
+    return messaging_meta, document, signature_references
 
 
 def _make_response(*payload, ref_to_message_id, sign):

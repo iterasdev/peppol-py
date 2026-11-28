@@ -30,23 +30,24 @@ def validate_certificate(cert, test):
     )
 
 
-def get_common_name_from_pem_certificate(cert):
+def get_common_name_country_from_pem_certificate(cert):
     import asn1crypto.pem
     import asn1crypto.x509
 
     cert_type_name, cert_headers, cert_der_bytes = asn1crypto.pem.unarmor(cert)
     assert cert_type_name == 'CERTIFICATE'
-    return get_common_name_from_der_certificate(cert_der_bytes)
+    return get_common_name_country_from_der_certificate(cert_der_bytes)
 
 
-def get_common_name_from_der_certificate(cert_der_bytes):
+def get_common_name_country_from_der_certificate(cert_der_bytes):
     import asn1crypto.x509
 
     parsed_cert = asn1crypto.x509.Certificate.load(cert_der_bytes)
 
-    return parsed_cert.subject.native['common_name']
+    return parsed_cert.subject.native['common_name'], parsed_cert.subject.native['country_name']
 
-def get_common_name_from_certfile(certfile):
+
+def get_common_name_country_from_certfile(certfile):
     with open(certfile, 'rb') as sender_certfile_f:
         sender_cert = sender_certfile_f.read()
-    return get_common_name_from_pem_certificate(sender_cert)
+    return get_common_name_country_from_pem_certificate(sender_cert)

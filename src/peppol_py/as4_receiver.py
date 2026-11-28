@@ -15,7 +15,8 @@ from lxml import etree
 from .as4 import NAMESPACES
 from .constants import XML_NS
 from .exception import InvalidAS4MessageError
-from .pki import validate_certificate, get_common_name_from_der_certificate, get_common_name_from_certfile
+from .pki import validate_certificate, get_common_name_country_from_der_certificate, \
+    get_common_name_country_from_certfile
 from .wsse import decrypt_as4_document, generate_xml_hash, canonical_as4_xml, sign_as4_envelope_and_body
 from .xmlhelpers import get_element_maker
 
@@ -82,8 +83,8 @@ def _parse_messaging_header(messaging) -> dict:
     party_info = messaging.xpath("eb:UserMessage/eb:PartyInfo", namespaces=NAMESPACES)[0]
     party_from = party_info.xpath("eb:From", namespaces=NAMESPACES)[0]
     party_to = party_info.xpath("eb:To", namespaces=NAMESPACES)[0]
-    result['from'] = party_from.xpath("eb:PartyId", namespaces=NAMESPACES)[0].text
-    result['to'] = party_to.xpath("eb:PartyId", namespaces=NAMESPACES)[0].text
+    result['sender_id'] = party_from.xpath("eb:PartyId", namespaces=NAMESPACES)[0].text
+    result['receiver_id'] = party_to.xpath("eb:PartyId", namespaces=NAMESPACES)[0].text
 
     # Values fixed in https://docs.peppol.eu/edelivery/as4/specification/#_party_identification
     assert party_from.xpath("eb:PartyId", namespaces=NAMESPACES)[0].attrib["type"] == "urn:fdc:peppol.eu:2017:identifiers:ap", "Invalid PartyID type"
@@ -95,10 +96,11 @@ def _parse_messaging_header(messaging) -> dict:
     collab_info = messaging.xpath("eb:UserMessage/eb:CollaborationInfo", namespaces=NAMESPACES)[0]
     assert collab_info.xpath("eb:AgreementRef", namespaces=NAMESPACES)[0].text == "urn:fdc:peppol.eu:2017:agreements:tia:ap_provider", "Invalid service type"
 
-    result['service'] = collab_info.xpath("eb:Service", namespaces=NAMESPACES)[0].text
-    result['service_type'] = collab_info.xpath("eb:Service", namespaces=NAMESPACES)[0].attrib["type"]
-    result['action'] = collab_info.xpath("eb:Action", namespaces=NAMESPACES)[0].text
+    result['process_type'] = collab_info.xpath("eb:Service", namespaces=NAMESPACES)[0].text
+    result['process_type_scheme'] = collab_info.xpath("eb:Service", namespaces=NAMESPACES)[0].attrib["type"]
+    result['document_type'] = collab_info.xpath("eb:Action", namespaces=NAMESPACES)[0].text.removeprefix("busdox-docid-qns::")
     result['conversation_id'] = collab_info.xpath("eb:ConversationId", namespaces=NAMESPACES)[0].text
+    result['transport_profile'] = 'peppol-transport-as4-v2_0'  # Hardcoded, for statistics
 
     """
     https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/467117656/eDelivery+AS4+-+1.14
@@ -301,9 +303,9 @@ def _process_message_security(security, messaging, body, attachments: dict, keyf
     certificate = _find_signing_cert(security)
     validate_certificate(certificate, test_environment)
     _verify_signature(security, certificate)
-    from_party_id = get_common_name_from_der_certificate(certificate)
+    from_party_id, from_party_country = get_common_name_country_from_der_certificate(certificate)
 
-    return unzipped_attachments, from_party_id, signature_references
+    return unzipped_attachments, from_party_id, from_party_country, signature_references
 
 
 def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, xmlsec_path, test_environment,
@@ -341,9 +343,10 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
         raise InvalidAS4MessageError("Invalid messaging metadata", "EBMS:0001")
 
     try:
-        plaintext_docs, sender_common_name, signature_references = _process_message_security(
+        plaintext_docs, sender_common_name, sender_country, signature_references = _process_message_security(
             security, messaging, body, attachments, keyfile, password, xmlsec_path, test_environment
         )
+        messaging_meta['sender_country'] = sender_country
     except InvalidAS4MessageError as e:
         e.ref_to_message_id = messaging_meta['message_id']
         raise e
@@ -355,12 +358,16 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
     except AssertionError:
         raise InvalidAS4MessageError("Invalid message security", "EBMS:0001", messaging_meta['message_id'])
 
-    if messaging_meta["from"] != sender_common_name:
+    if messaging_meta["sender_id"] != sender_common_name:
         raise InvalidAS4MessageError("Sender in XML does not mach certificate name", "EBMS:0101",
                                      messaging_meta['message_id'])
 
-    our_cn = get_common_name_from_certfile(certfile)
-    if messaging_meta["to"] != our_cn:
+    messaging_meta["sender_common_name"] = sender_common_name
+
+    our_cn, our_country = get_common_name_country_from_certfile(certfile)
+    messaging_meta["receiver_common_name"] = our_cn
+    messaging_meta["receiver_country"] = our_country
+    if messaging_meta["receiver_id"] != our_cn:
         raise InvalidAS4MessageError("Receiver in XML does not mach our certificate name", "EBMS:0103",
                                      messaging_meta['message_id'])
 
@@ -369,7 +376,7 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
                                      messaging_meta['message_id'])
     document = list(plaintext_docs.values())[0]
 
-    if messaging_meta['service'] == "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service":
+    if messaging_meta['process_type'] == "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service":
         """
         https://docs.oasis-open.org/ebxml-msg/ebms/v3.0/core/os/ebms_core-3.0-spec-os.pdf
         "When the value of this element is http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test, then the
@@ -377,7 +384,7 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
         Such a value for the eb:Action element only indicates that the user message is sent for testing purposes and
         does not require any specific handling by the MSH" (5.2.2.9)
         """
-        if messaging_meta['action'] != "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test"
+        if messaging_meta['document_type'] != "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test":
             raise InvalidAS4MessageError("Invalid service combination", "EBMS:0001",
                                          messaging_meta['message_id'])
 

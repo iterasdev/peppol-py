@@ -4,7 +4,7 @@ from pathlib import Path
 from lxml import etree
 from lxml.builder import ElementMaker
 
-from .pki import validate_certificate, get_common_name_from_pem_certificate
+from .pki import validate_certificate, get_common_name_country_from_pem_certificate
 from .smp import get_service_info_for_participant_from_smp
 from .exception import make_sendpeppol_error
 from .as4_sender import get_headers_and_body_for_posting_as4_document
@@ -181,10 +181,10 @@ def send_peppol_document(
 
     with open(certfile, 'rb') as sender_certfile_f:
         sender_cert = sender_certfile_f.read()
-    service_provider_id = get_common_name_from_pem_certificate(sender_cert)
+    service_provider_id, _ = get_common_name_country_from_pem_certificate(sender_cert)
 
     validate_certificate(receiver_cert, test_environment)
-    to_party_id = get_common_name_from_pem_certificate(receiver_cert)
+    to_party_id, _ = get_common_name_country_from_pem_certificate(receiver_cert)
 
     stats = {
         'timestamp': utc_timestamp,

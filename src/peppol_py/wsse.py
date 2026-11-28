@@ -13,13 +13,12 @@ import hashlib
 import gzip
 
 from .xmlhelpers import get_element_maker
-from .constants import ENV_NS, WSSE_NS, WSU_NS, WSS_BASE, ENC_NS, DS_NS
+from .constants import ENV_NS, WSSE_NS, WSU_NS, WSS_BASE, ENC_NS, DS_NS, XML_CANONICAL_C14N
 from .exception import make_sendpeppol_error
 
 ENC11_NS = 'http://www.w3.org/2009/xmlenc11#'
 WSSE11_NS = 'http://docs.oasis-open.org/wss/oasis-wss-wssecurity-secext-1.1.xsd'
 
-XML_CANONICAL_C14N = 'http://www.w3.org/2001/10/xml-exc-c14n#'
 WSS_ATTACHMENT_SIGNATURE_TRANSFORM = 'http://docs.oasis-open.org/wss/oasis-wss-SwAProfile-1.1#Attachment-Content-Signature-Transform'
 
 WSS_BASE64B_ENCODING_TYPE = WSS_BASE + 'oasis-200401-wss-soap-message-security-1.0#Base64Binary'
@@ -41,6 +40,24 @@ NAMESPACES = {
     'ds': DS_NS
 }
 
+
+def canonical_as4_xml(element, indentation_level=0, inclusive_ns_prefixes=None):
+    # definition of "canonical":
+    # - have all namespaces so that it is valid xml (even if this is not what is submitted over the network)
+    # - be transformed using c14n (NOT c14n2!) with the exclude option
+    # - proper indentation as on the wire
+    out = io.BytesIO()
+    if indentation_level is not None:
+        xml.etree.ElementTree.indent(element, ' ', indentation_level)
+    etree.ElementTree(element).write(out, method='c14n', exclusive=True, inclusive_ns_prefixes=inclusive_ns_prefixes)
+    return out.getvalue()
+
+
+def generate_xml_hash(element, indentation_level=0, inclusive_ns_prefixes=None):
+    canonical_xml = canonical_as4_xml(element, indentation_level, inclusive_ns_prefixes)
+    return base64.b64encode(hashlib.sha256(canonical_xml).digest()).decode('utf-8')
+
+
 # We need to manually "craft" a signature because xmlsec doesn't
 # properly handle external content. It does support cid and tries to
 # resolve it to a file in the current working directory, but this only
@@ -55,33 +72,21 @@ def sign_as4_envelope_and_body(envelope, attachment_id, doc_hash, body, messagin
     security_token = generate_binary_security_token_xml(E, ns, cert, 'signkey')
     security.insert(0, security_token)
 
-    # definition of "canonical":
-    # - have all namespaces so that it is valid xml (even if this is not what is submitted over the network)
-    # - be transformed using c14n (NOT c14n2!) with the exclude option
-    # - proper indentation depending on where in the tree the element is situated
-    def canonical_as4_xml(element, indentation_level=0):
-        out = io.BytesIO()
-        xml.etree.ElementTree.indent(element, ' ', indentation_level)
-        etree.ElementTree(element).write(out, method='c14n', exclusive=True)
-        return out.getvalue()
-
-    def generate_xml_hash(element, indentation_level=0):
-        return base64.b64encode(hashlib.sha256(canonical_as4_xml(element, indentation_level)).digest()).decode('utf-8')
-
     messaging_hash = generate_xml_hash(messaging, 5)
     messaging_id = messaging.get(ns("wsu", "Id"))
 
     body_hash = generate_xml_hash(body)
     body_id = body.get(ns("wsu", "Id"))
 
-    signature_info = E(ns('ds', 'SignedInfo'),
-                       E(ns('ds', 'CanonicalizationMethod'),
-                         E(ns('ec', 'InclusiveNamespaces'), PrefixList='env'),
-                         Algorithm=XML_CANONICAL_C14N),
-                       E(ns('ds', 'SignatureMethod'), Algorithm=XML_RSA_SHA256),
-                       generate_digest_reference(E, ns, body_id, XML_CANONICAL_C14N, body_hash),
-                       generate_digest_reference(E, ns, messaging_id, XML_CANONICAL_C14N, messaging_hash),
-                       generate_digest_reference(E, ns, attachment_id, WSS_ATTACHMENT_SIGNATURE_TRANSFORM, doc_hash))
+    signature_info = E(
+        ns('ds', 'SignedInfo'),
+        E(ns('ds', 'CanonicalizationMethod'),
+          E(ns('ec', 'InclusiveNamespaces'), PrefixList='env'),
+          Algorithm=XML_CANONICAL_C14N),
+        E(ns('ds', 'SignatureMethod'), Algorithm=XML_RSA_SHA256),
+        generate_digest_reference(E, ns, body_id, XML_CANONICAL_C14N, body_hash),
+        generate_digest_reference(E, ns, messaging_id, XML_CANONICAL_C14N, messaging_hash),
+        *([generate_digest_reference(E, ns, attachment_id, WSS_ATTACHMENT_SIGNATURE_TRANSFORM, doc_hash)] if attachment_id else []))
 
     key = xmlsec.Key.from_file(keyfile, xmlsec.KeyFormat.PEM, password)
     key.load_cert_from_memory(cert, xmlsec.KeyFormat.PEM)

@@ -1,13 +1,22 @@
 import base64
+import copy
+import datetime
 import email
 import gzip
+import hashlib
+import socket
+import uuid
 from typing import Tuple
+
+import xmlsec
+from certvalidator import ValidationError
 from lxml import etree
 
 from .as4 import NAMESPACES
-from .constants import ENC_NS
+from .constants import XML_NS
 from .exception import InvalidAS4MessageError
-from .wsse import decrypt_as4_document
+from .pki import validate_certificate, get_common_name_from_der_certificate, get_common_name_from_certfile
+from .wsse import decrypt_as4_document, generate_xml_hash, canonical_as4_xml, sign_as4_envelope_and_body
 from .xmlhelpers import get_element_maker
 
 E, ns = get_element_maker(NAMESPACES)
@@ -24,7 +33,7 @@ def _get_soap_and_attachments(headers: dict, body: bytes) -> Tuple[bytes, dict]:
     SOAP Body.  Conformant eDelivery AS4 messages therefore always have an empty SOAP Body."
     """
     if "content-type" not in headers:
-        raise InvalidAS4MessageError("Content-Type header missing")
+        raise InvalidAS4MessageError("Content-Type header missing", "EBMS:0007")
     content_type = headers["content-type"]
     if content_type.startswith("multipart/related"):
         content_type_components = {
@@ -33,9 +42,9 @@ def _get_soap_and_attachments(headers: dict, body: bytes) -> Tuple[bytes, dict]:
             if "=" in part
         }
         if content_type_components.get("type") != "application/soap+xml":
-            raise InvalidAS4MessageError("Invalid content subtype, expected application/soap+xml")
+            raise InvalidAS4MessageError("Invalid content subtype, expected application/soap+xml", "EBMS:0007")
         if not "boundary" in content_type_components:
-            raise InvalidAS4MessageError("No boundary in content-type")
+            raise InvalidAS4MessageError("No boundary in content-type", "EBMS:0007")
 
         # Use Python's MIME parser, even if this is not email, still better than rolling our own
         parsed_mime = email.message_from_bytes(
@@ -51,12 +60,12 @@ def _get_soap_and_attachments(headers: dict, body: bytes) -> Tuple[bytes, dict]:
                 if "Content-ID" in headers:
                     attachments[headers["Content-ID"].lstrip("<").rstrip(">")] = part.get_payload(decode=True)
         if not soap_xml:
-            raise InvalidAS4MessageError("soap+xml not found in body")
+            raise InvalidAS4MessageError("soap+xml not found in body", "EBMS:0007")
         return soap_xml, attachments
     elif content_type == "application/soap+xml":
         return body, {}
     else:
-        raise InvalidAS4MessageError("Content-Type not understood")
+        raise InvalidAS4MessageError("Content-Type not understood", "EBMS:0007")
 
 
 def _parse_messaging_header(messaging) -> dict:
@@ -89,7 +98,7 @@ def _parse_messaging_header(messaging) -> dict:
     result['service'] = collab_info.xpath("eb:Service", namespaces=NAMESPACES)[0].text
     result['service_type'] = collab_info.xpath("eb:Service", namespaces=NAMESPACES)[0].attrib["type"]
     result['action'] = collab_info.xpath("eb:Action", namespaces=NAMESPACES)[0].text
-    result['conversation_id'] = collab_info.xpath("eb:Action", namespaces=NAMESPACES)[0].text
+    result['conversation_id'] = collab_info.xpath("eb:ConversationId", namespaces=NAMESPACES)[0].text
 
     """
     https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/467117656/eDelivery+AS4+-+1.14
@@ -130,11 +139,11 @@ def _parse_messaging_header(messaging) -> dict:
         }
         encoding = props.get('Encoding', 'UTF-8')
         if props["MimeType"] != "application/xml":
-            raise InvalidAS4MessageError("Non-XML parts currently not supported")
+            raise InvalidAS4MessageError("Non-XML parts currently not supported", "EBMS:0010")
         if props["CompressionType"] != "application/gzip":
-            raise InvalidAS4MessageError("Non-gzip compression currently not supported")
+            raise InvalidAS4MessageError("Non-gzip compression currently not supported", "EBMS:0010")
         if not part.attrib["href"].startswith("cid:"):
-            raise InvalidAS4MessageError("Part location must be a Content-ID")
+            raise InvalidAS4MessageError("Part location must be a Content-ID", "EBMS:0010")
         result['parts'].append({
             "href": part.attrib["href"],
             "mime_type": props["MimeType"],
@@ -145,14 +154,116 @@ def _parse_messaging_header(messaging) -> dict:
     return result
 
 
-def _process_message_security(security, attachments: dict, keyfile, password, xmlsec_path):
-    # TODO: What to do with BinarySecurityToken?
+def _find_signing_cert(security):
+    signature = security.findall(ns("ds", "Signature"))[0]
+    key_info = signature.find(ns("ds", "KeyInfo"))
+    token_reference = key_info.find(ns("wsse", "SecurityTokenReference"))
+    reference = token_reference.find(ns("wsse", "Reference"))
+    if reference is None:
+        raise InvalidAS4MessageError("Unsupported KeyInfo style", "EBMS:0101")
+    assert reference.attrib["ValueType"] == "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-x509-token-profile-1.0#X509v3", "Unsupported token type"
+    key_uri = reference.attrib["URI"].removeprefix("#")
+    tokens = security.xpath("wsse:BinarySecurityToken[@wsu:Id=$i]", namespaces=NAMESPACES, i=key_uri)
+    if len(tokens) != 1:
+        raise InvalidAS4MessageError("Signing certificate not found", "EBMS:0101")
+
+    return base64.b64decode("".join(tokens[0].text.split()))
+
+
+def _verify_digests(security, attachments, decrypted_attachments, messaging, body):
+    signature = security.findall(ns("ds", "Signature"))[0]
+    signed_info = signature.find(ns("ds", "SignedInfo"))
+
+    expected_contents = {}
+
+    body_id = body.get(ns("wsu", "Id"))
+    expected_contents["#" + body_id] = body
+
+    messaging_id = messaging.get(ns("wsu", "Id"))
+    expected_contents["#" + messaging_id] = messaging
+
+    for a, encrypted in attachments.items():
+        if a not in decrypted_attachments:
+            raise InvalidAS4MessageError("Attachment was not decrypted", "EBMS:0103")
+        expected_contents["cid:" + a] = decrypted_attachments[a]
+
+    for reference in signed_info.findall(ns("ds", "Reference")):
+        expected_content = expected_contents.pop(reference.attrib["URI"])
+
+        assert len(reference.find(ns("ds", "Transforms")).findall(ns("ds", "Transform"))) == 1, "Only one transform is expected"
+        transform = reference.find(ns("ds", "Transforms")).find(ns("ds", "Transform")).attrib["Algorithm"]
+
+        # Let's hope there's only these two allowed transform algorithms, couldn't find any docs on that
+        if isinstance(expected_content, bytes):
+            assert transform == "http://docs.oasis-open.org/wss/oasis-wss-SwAProfile-1.1#Attachment-Content-Signature-Transform", "Unexpected transform algorithm"
+            expected_digest = base64.b64encode(hashlib.sha256(expected_content).digest()).decode('ascii')
+
+        else:
+            assert transform == "http://www.w3.org/2001/10/xml-exc-c14n#", "Unexpected transform algorithm"
+
+            inclusive_ns_prefixes = []
+            inclusive_namespaces = reference.find(ns("ds", "Transforms")).find(ns("ds", "Transform")).find(ns("ec", "InclusiveNamespaces"))
+            if inclusive_namespaces is not None:
+                inclusive_ns_prefixes = inclusive_namespaces.attrib["PrefixList"].split()
+
+            expected_digest = generate_xml_hash(expected_content, None, inclusive_ns_prefixes=inclusive_ns_prefixes)
+
+        # https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/467117656/eDelivery+AS4+-+1.14
+        # "The PMode[].Security.X509.Signature.HashFunction parameter MUST be set to  http://www.w3.org/2001/04/xmlenc#sha256 ."
+        assert reference.find(ns("ds", "DigestMethod")).attrib["Algorithm"] == "http://www.w3.org/2001/04/xmlenc#sha256", "Unsupported digest method"
+
+        digest_value = reference.find(ns("ds", "DigestValue")).text.strip()
+        if expected_digest != digest_value:
+            raise InvalidAS4MessageError(f"Invalid signature digest value on '{reference.attrib['URI']}'",
+                                         "EBMS:0101")
+
+    if expected_contents:
+        raise InvalidAS4MessageError("Not all components of the message were part of the signature",
+                                     "EBMS:0101")
+
+
+def _verify_signature(security, certificate):
+    signature = security.findall(ns("ds", "Signature"))[0]
+    signed_info = signature.find(ns("ds", "SignedInfo"))
+
+    assert signed_info.find(ns("ds", "CanonicalizationMethod")).attrib["Algorithm"] == "http://www.w3.org/2001/10/xml-exc-c14n#", "Invalid canonicalization algorithm"
+
+    # https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/467117656/eDelivery+AS4+-+1.14
+    # "The PMode[].Security.X509.Signature.Algorithm parameter MUST be set to  http://www.w3.org/2001/04/xmldsig-more#rsa-sha256 ."
+    assert signed_info.find(ns("ds", "SignatureMethod")).attrib["Algorithm"] == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", "Invalid signature algorithm"
+
+    inclusive_ns_prefixes = []
+    inclusive_namespaces = signed_info.find(ns("ds", "CanonicalizationMethod")).find(ns("ec", "InclusiveNamespaces"))
+    if inclusive_namespaces is not None:
+        inclusive_ns_prefixes = inclusive_namespaces.attrib["PrefixList"].split()
+
+    signed_data = canonical_as4_xml(signed_info, indentation_level=None, inclusive_ns_prefixes=inclusive_ns_prefixes)
+    sig_value = base64.b64decode("".join(signature.findtext(ns("ds", "SignatureValue")).split()))
+
+    ctx = xmlsec.SignatureContext()
+    ctx.key = xmlsec.Key.from_memory(certificate, xmlsec.constants.KeyDataFormatCertDer)
+    try:
+        ctx.verify_binary(signed_data, xmlsec.constants.TransformRsaSha256, sig_value)
+    except xmlsec.Error as e:
+        raise InvalidAS4MessageError("Invalid signature value", "EBMS:0101") from e
+
+
+def _process_message_security(security, messaging, body, attachments: dict, keyfile, password, xmlsec_path,
+                              test_environment):
+    # Decrypt first
+    signature = security.findall(ns("ds", "Signature"))[0]
+    signed_references = []
+    for reference in signature.find(ns("ds", "SignedInfo")).findall(ns("ds", "Reference")):
+        signed_references.append(reference.attrib["URI"])
+
     key_map = {}
     enc_keys = security.findall(ns("xenc", "EncryptedKey"))
     for enc_key in enc_keys:
         key_map[enc_key.attrib["Id"]] = enc_key
 
     enc_datas = security.findall(ns("xenc", "EncryptedData"))
+    decrypted_attachments = {}
+    unzipped_attachments = {}
     for enc_data in enc_datas:
         """
         https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/467117656/eDelivery+AS4+-+1.14
@@ -160,7 +271,8 @@ def _process_message_security(security, attachments: dict, keyfile, password, xm
         This is the algorithm used as value for the Algorithm attribute of xenc:EncryptionMethod on xenc:EncryptedData."
         """
         assert enc_data.find(ns("xenc", "EncryptionMethod")).attrib["Algorithm"] == "http://www.w3.org/2009/xmlenc11#aes128-gcm", "Invalid algorithm"
-        key_id = enc_data.find(ns("ds", "KeyInfo")).find(ns("wsse", "SecurityTokenReference")).find(ns("wsse", "Reference")).attrib["URI"].lstrip("#")
+        key_id = enc_data.find(ns("ds", "KeyInfo")).find(ns("wsse", "SecurityTokenReference")).find(
+            ns("wsse", "Reference")).attrib["URI"].lstrip("#")
         assert key_id in key_map, "Invalid key ID"
         cipher_ref = enc_data.find(ns("xenc", "CipherData")).find(ns("xenc", "CipherReference"))
         uri = cipher_ref.attrib["URI"]
@@ -174,54 +286,173 @@ def _process_message_security(security, attachments: dict, keyfile, password, xm
         key_info = enc_data_copy.find(ns("ds", "KeyInfo"))
         key_info.replace(key_info.find(ns("wsse", "SecurityTokenReference")), key_map[key_id])
         cipher_ref = enc_data_copy.find(ns("xenc", "CipherData"))
-        cipher_ref.replace(cipher_ref.find(ns("xenc", "CipherReference")), E(ns('xenc', 'CipherValue'), base64.b64encode(ciphertext).decode()))
+        cipher_ref.replace(cipher_ref.find(ns("xenc", "CipherReference")),
+                           E(ns('xenc', 'CipherValue'), base64.b64encode(ciphertext).decode()))
         plaintext_gzipped = decrypt_as4_document(enc_data_copy, keyfile, password, xmlsec_path)
         plaintext = gzip.decompress(plaintext_gzipped)
+        decrypted_attachments[uri[4:]] = plaintext_gzipped
+        unzipped_attachments[uri[4:]] = plaintext
 
-        # TODO: Validate signature
-        yield uri[4:], plaintext
+    # Verify digests
+    _verify_digests(security, attachments, decrypted_attachments, messaging, body)
+    signature_references = security.find(ns("ds", "Signature")).find(ns("ds", "SignedInfo")).findall(ns("ds", "Reference"))
+
+    # Verify actual signature
+    certificate = _find_signing_cert(security)
+    validate_certificate(certificate, test_environment)
+    _verify_signature(security, certificate)
+    from_party_id = get_common_name_from_der_certificate(certificate)
+
+    return unzipped_attachments, from_party_id, signature_references
 
 
-
-def unpack_as4_message(headers: dict, body: bytes, keyfile, password, xmlsec_path) -> bytes:
+def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, xmlsec_path, test_environment,
+                       accept_callback) -> Tuple[dict, bytes, etree.Element]:
     headers = {k.lower(): v for k, v in headers.items()}
     soap_xml, attachments = _get_soap_and_attachments(headers, body)
 
     try:
         root = etree.fromstring(soap_xml)
     except etree.XMLSyntaxError:
-        raise InvalidAS4MessageError("SOAP body not parsable as XML")
+        raise InvalidAS4MessageError("SOAP body not parsable as XML", "EBMS:0007")
 
     if root.tag != ns("env", "Envelope"):
-        raise InvalidAS4MessageError("Root element is not Envelope")
+        raise InvalidAS4MessageError("Root element is not Envelope", "EBMS:0004")
 
     if (header := root.find(ns("env", "Header"))) is None:
-        raise InvalidAS4MessageError("Header element is not found")
+        raise InvalidAS4MessageError("Header element is not found", "EBMS:0004")
 
     if (security := header.find(ns("wsse", "Security"))) is None:
-        raise InvalidAS4MessageError("Security element is not found")
+        raise InvalidAS4MessageError("Security element is not found", "EBMS:0004")
 
     if (messaging := header.find(ns("eb", "Messaging"))) is None:
-        raise InvalidAS4MessageError("Messaging element is not found")
-
-    try:
-
-        messaging_meta = _parse_messaging_header(messaging)
-        plaintext_docs = list(_process_message_security(security, attachments, keyfile, password, xmlsec_path))
-    except (IndexError, KeyError):
-        raise InvalidAS4MessageError("Could not find required element in Messaging")
-    except AssertionError:
-        raise InvalidAS4MessageError("Invalid messaging metadata")
-
-
-    # TODO: check if messaging_meta[to] is matching our certificate CN
-    # TODO: check if messaging_meta[from] is matching the sender's certificate CN
-    # TODO: check if messaging_meta[final_recipient] is someone we are accepting things for
-    # TODO: check if messaging_meta[service] and messaging_meta[action] are things we are accepting for this recipient
-    print(messaging_meta)
-    print(plaintext_docs)
+        raise InvalidAS4MessageError("Messaging element is not found", "EBMS:0004")
 
     if (body := root.find(ns("env", "Body"))) is not None:
         if len(body):
             # "Conformant eDelivery AS4 messages therefore always have an empty SOAP Body.  "
-            raise InvalidAS4MessageError("Body element is not empty")
+            raise InvalidAS4MessageError("Body element is not empty", "EBMS:0008")
+
+    try:
+        messaging_meta = _parse_messaging_header(messaging)
+    except (IndexError, KeyError):
+        raise InvalidAS4MessageError("Could not find required element in Messaging", "EBMS:0003")
+    except AssertionError:
+        raise InvalidAS4MessageError("Invalid messaging metadata", "EBMS:0001")
+
+    try:
+        plaintext_docs, sender_common_name, signature_references = _process_message_security(
+            security, messaging, body, attachments, keyfile, password, xmlsec_path, test_environment
+        )
+    except InvalidAS4MessageError as e:
+        e.ref_to_message_id = messaging_meta['message_id']
+        raise e
+    except ValidationError as e:
+        raise InvalidAS4MessageError("Could not validate certificate", "EBMS:0101", messaging_meta['message_id'])
+    except (IndexError, KeyError):
+        raise InvalidAS4MessageError("Could not find required element in Security", "EBMS:0003",
+                                     messaging_meta['message_id'])
+    except AssertionError:
+        raise InvalidAS4MessageError("Invalid message security", "EBMS:0001", messaging_meta['message_id'])
+
+    if messaging_meta["from"] != sender_common_name:
+        raise InvalidAS4MessageError("Sender in XML does not mach certificate name", "EBMS:0101",
+                                     messaging_meta['message_id'])
+
+    our_cn = get_common_name_from_certfile(certfile)
+    if messaging_meta["to"] != our_cn:
+        raise InvalidAS4MessageError("Receiver in XML does not mach our certificate name", "EBMS:0103",
+                                     messaging_meta['message_id'])
+
+    """
+    https://docs.peppol.eu/edelivery/as4/specification/#_feedback_when_receiver_is_not_serviced
+    "When an Access Point receives a business document, it SHOULD check whether it services the addressed participant
+    for the specific document type id and process id, in order to be able to deliver the message. If a MSH is able to
+    execute custom validations of the payload of a User Message during the ebMS message processing, it is RECOMMENDED
+    that the Access Point includes the check on the addressee, document type id and process id. In case the addressed
+    participant is not serviced for the specific document type and process by the Access Point, it MUST generate and
+    send back an ebMS Error."
+    """
+    if not accept_callback(messaging_meta):
+        raise InvalidAS4MessageError("Documents of this type are not accepted for this recipient", "EBMS:0004",
+                                     messaging_meta['message_id'])
+
+    if len(plaintext_docs) != 1:
+        raise InvalidAS4MessageError("Currently only one document per transmission is supported", "EBMS:0004",
+                                     messaging_meta['message_id'])
+
+    """
+    Payload schema validation is currently not mandatory:
+    
+    https://ec.europa.eu/digital-building-blocks/sites/spaces/DIGITAL/pages/467117656/eDelivery+AS4+-+1.14
+    "For each business process, for each exchange involving exchange of XML documents, a specification SHOULD be agreed
+    that defines the XML schema definition (XSD) that the XML document is expected to conform to. The mapping from AS4
+    headers including eb:Service and eb:Action to XSDs SHOULD be unique, allowing Receivers to validate XML documents
+    using a specific XML schema. Note that there is no requirement that any XML schema validation is done by the AS4 MSH."
+    """
+
+    return messaging_meta, list(plaintext_docs.values())[0], signature_references
+
+
+def _make_response(*payload, ref_to_message_id, sign):
+    hostname = socket.getfqdn()
+    message_id = '{}@{}'.format(uuid.uuid4(), hostname)
+    utc_timestamp = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).isoformat()
+    ref_el = [E(ns("eb", "RefToMessageId"), ref_to_message_id)] if ref_to_message_id else []
+    security = [E(ns('wsse', 'Security'), { ns('env', 'mustUnderstand'): 'true' })] if sign else []
+    root = E(ns("env", "Envelope"),
+             E(ns("env", "Header"),
+               E(ns("eb", "Messaging"),
+                 E(ns("eb", "SignalMessage"),
+                   E(ns("eb", "MessageInfo"),
+                     E(ns("eb", "Timestamp"), utc_timestamp),
+                     E(ns("eb", "MessageId"), message_id),
+                     *ref_el),
+                   *payload),
+                 {ns('env', 'mustUnderstand'): 'true', ns("wsu", "Id"): "msg-" + str(uuid.uuid4()) }),
+               *security),
+             E(ns("env", "Body"), { ns("wsu", "Id"): "body-" + str(uuid.uuid4()) }))
+    return root
+
+
+def make_error_response(ref_to_message_id, err_msg, err_code, err_severity):
+    root = _make_response(
+        E(ns("eb", "Error"),
+          E(ns("eb", "Description"), err_msg, {f"{{{XML_NS}}}lang": 'en'}),
+          errorCode=err_code,
+          severity=err_severity,
+          **({"refTomessageInError": ref_to_message_id} if ref_to_message_id else {})),
+        ref_to_message_id=ref_to_message_id,
+        sign=False,
+    )
+    etree.cleanup_namespaces(root)
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8")
+
+
+def make_receipt_response(ref_to_message_id, signature_references, certfile, keyfile, password):
+    with open(certfile, 'rb') as certfile_f:
+        cert = certfile_f.read()
+
+    nri = E(ns("ebbp", "NonRepudiationInformation"),
+            *[
+                E(ns("ebbp", "MessagePartNRInformation"), copy.deepcopy(ref))
+                for ref in signature_references
+            ])
+
+    root = _make_response(
+        E(ns("eb", "Receipt"), nri),
+        ref_to_message_id=ref_to_message_id,
+        sign=True,
+    )
+    sign_as4_envelope_and_body(
+        root,
+        None,
+        None,
+        root.find(ns("env", "Body")),
+        root.find(ns("env", "Header")).find(ns("eb", "Messaging")),
+        cert,
+        keyfile,
+        password
+    )
+    etree.cleanup_namespaces(root)
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8")

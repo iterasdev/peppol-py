@@ -4,8 +4,9 @@ from lxml import etree
 from lxml.builder import ElementMaker
 
 from .exception import SendPeppolError, make_sendpeppol_error
+from .pki import get_common_name_from_certfile
 from .validation import validate_peppol_document
-from .sender import send_peppol_document, get_common_name_from_certificate
+from .sender import send_peppol_document
 
 PEPPOL_ORGANIZATION_ID_TYPES = {
     # https://docs.peppol.eu/edelivery/codelists/v9.3/Peppol%20Code%20Lists%20-%20Participant%20identifier%20schemes%20v9.3.json
@@ -115,11 +116,6 @@ def generate_organization_id(E, ns, id_name, organization_id, organization_id_ty
     scheme_id, org_id = clean_organization_id(organization_id, organization_id_type)
 
     return E(ns("cbc", id_name), org_id, **skip_none_kwargs({'schemeID': scheme_id}))
-
-def generate_common_name(certfile):
-    with open(certfile, 'rb') as sender_certfile_f:
-        sender_cert = sender_certfile_f.read()
-    return get_common_name_from_certificate(sender_cert)
 
 def generate_peppol_statistics_header(E, from_date, to_date, sender_common_name):
     return E('Header',
@@ -263,7 +259,7 @@ def send_peppol_statistics(
 
     ``receiver_id`` (str): Receiver participant, defaults to the OpenPeppol organization
     """
-    sender_common_name = generate_common_name(certfile)
+    sender_common_name = get_common_name_from_certfile(certfile)
     end_user_xml = render_peppol_end_user_statistics_xml(aggr_stats, sender_common_name)
     transaction_xml = render_peppol_transaction_statistics_xml(aggr_stats, sender_common_name)
 

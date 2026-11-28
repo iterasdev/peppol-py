@@ -4,6 +4,7 @@ from pathlib import Path
 from lxml import etree
 from lxml.builder import ElementMaker
 
+from .pki import validate_certificate, get_common_name_from_pem_certificate
 from .smp import get_service_info_for_participant_from_smp
 from .exception import make_sendpeppol_error
 from .as4_sender import get_headers_and_body_for_posting_as4_document
@@ -68,43 +69,6 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
     business_doc = E("StandardBusinessDocument", header, ubl, xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader")
 
     return etree.tostring(business_doc), business_doc
-
-def get_common_name_from_certificate(cert):
-    import asn1crypto.pem
-    import asn1crypto.x509
-
-    cert_type_name, cert_headers, cert_der_bytes = asn1crypto.pem.unarmor(cert)
-    assert cert_type_name == 'CERTIFICATE'
-    parsed_cert = asn1crypto.x509.Certificate.load(cert_der_bytes)
-
-    return parsed_cert.subject.native['common_name']
-
-def validate_certificate(cert, test):
-    import asn1crypto.pem
-    from certvalidator import ValidationContext, CertificateValidator
-
-    certfolder = Path(__file__).parent / "data" / "certs"
-    if datetime.datetime.now(datetime.UTC) > datetime.datetime(2026, 4, 1, 0, 0, 0, tzinfo=datetime.UTC):
-        # See G2→G3 migration plan: https://openpeppol.atlassian.net/wiki/spaces/RR/pages/4387602465/2025.06.17+PKI+Migration+Plan
-        cabundle = certfolder / ('ap-test-truststore-g3.pem' if test else 'ap-prod-truststore-g3.pem')
-    else:
-        cabundle = certfolder / ('ap-test-truststore-g2-g3.pem' if test else 'ap-prod-truststore-g2-g3.pem')
-    trust_roots = []
-    with open(cabundle, 'rb') as f:
-        for _, _, der_bytes in asn1crypto.pem.unarmor(f.read(), multiple=True):
-            trust_roots.append(der_bytes)
-
-    context = ValidationContext(
-        allow_fetching=True,
-        trust_roots=trust_roots,
-        revocation_mode="hard-fail",
-    )
-    validator = CertificateValidator(cert, validation_context=context)
-    validator.validate_usage(
-        key_usage={"key_encipherment", "digital_signature"},
-        extended_key_usage={"client_auth"},
-        extended_optional=False,
-    )
 
 
 def send_peppol_document(
@@ -187,10 +151,10 @@ def send_peppol_document(
 
     with open(certfile, 'rb') as sender_certfile_f:
         sender_cert = sender_certfile_f.read()
-    service_provider_id = get_common_name_from_certificate(sender_cert)
+    service_provider_id = get_common_name_from_pem_certificate(sender_cert)
 
     validate_certificate(receiver_cert, test_environment)
-    to_party_id = get_common_name_from_certificate(receiver_cert)
+    to_party_id = get_common_name_from_pem_certificate(receiver_cert)
 
     stats = {
         'timestamp': utc_timestamp,

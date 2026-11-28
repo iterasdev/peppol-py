@@ -16,4 +16,8 @@ class ReceivePeppolError(Exception):
 
 
 class InvalidAS4MessageError(ReceivePeppolError):
-    pass
+    def __init__(self, message, error_code, severity="failure", ref_to_message_id=None):
+        self.error_code = error_code
+        self.severity = severity
+        self.ref_to_message_id = ref_to_message_id
+        super().__init__(message)

@@ -107,7 +107,8 @@ from peppol_py import send_peppol_document
 stats = send_peppol_document(
     document_content, xmlsec_path, keyfile, keyfile_password, certfile,
     sender_id=None, receiver_id=None, sender_country=None,
-    document_type_version=None, test_environment=True, timeout=20, dryrun=False
+    document_type_version=None, test_environment=True, timeout=20, dryrun=False,
+    user_agent="peppol-py", unique_id=None, mls_receiver=None, mls_type="ALWAYS_SEND"
 )
 ```
 

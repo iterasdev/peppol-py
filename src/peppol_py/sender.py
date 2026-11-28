@@ -4,6 +4,7 @@ from pathlib import Path
 from lxml import etree
 from lxml.builder import ElementMaker
 
+from .pki import validate_certificate, get_common_name_country_from_pem_certificate
 from .smp import get_service_info_for_participant_from_smp
 from .exception import make_sendpeppol_error
 from .as4_sender import get_headers_and_body_for_posting_as4_document
@@ -21,18 +22,38 @@ def get_document_type_from_ubl(ubl, document_type_version=None):
 
     return root_ns + '::' + root_tag + '##' + ubl.findtext('./{*}CustomizationID') + '::' + document_type_version
 
-def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id):
+def wrap_ubl_in_peppol_standard_business_document_header(
+    ubl, utc_timestamp, unique_id, document_type, process_type, sender_id, sender_country,
+    receiver_id, mls_receiver, mls_type
+):
     E = ElementMaker(nsmap={})
 
-    unique_id = utc_timestamp.replace(':', '')
-
-    id_element = ubl.find('./{*}ID')
-    if id_element is not None:
-        unique_id = id_element.text + '-' + unique_id
+    if unique_id is None:
+        unique_id = utc_timestamp.replace(':', '')
+        id_element = ubl.find('./{*}ID')
+        if id_element is not None:
+            unique_id = id_element.text + '-' + unique_id
 
     root_ns, root_tag = split_tag(ubl)
 
     document_type_version = document_type.rsplit(':', 1)[1]
+
+    mls_scopes = []
+    if mls_receiver:
+        assert mls_receiver.startswith("0242:")
+        mls_scopes.append(
+            E("Scope",
+              E("Type", "MLS_TO"),
+              E("InstanceIdentifier", mls_receiver),
+              E("Identifier", "iso6523-actorid-upis"))
+        )
+    if mls_type:
+        assert mls_type in ("FAILURE_ONLY", "ALWAYS_SEND")
+        mls_scopes.append(
+            E("Scope",
+              E("Type", "MLS_TYPE"),
+              E("InstanceIdentifier", mls_type))
+        )
 
     header = E("StandardBusinessDocumentHeader",
           E("HeaderVersion", "1.0"),
@@ -62,49 +83,13 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
               E("Type", "COUNTRY_C1"),
               E("InstanceIdentifier", sender_country),
               ),
+            *mls_scopes,
             )
           )
 
     business_doc = E("StandardBusinessDocument", header, ubl, xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader")
 
     return etree.tostring(business_doc), business_doc
-
-def get_common_name_from_certificate(cert):
-    import asn1crypto.pem
-    import asn1crypto.x509
-
-    cert_type_name, cert_headers, cert_der_bytes = asn1crypto.pem.unarmor(cert)
-    assert cert_type_name == 'CERTIFICATE'
-    parsed_cert = asn1crypto.x509.Certificate.load(cert_der_bytes)
-
-    return parsed_cert.subject.native['common_name']
-
-def validate_certificate(cert, test):
-    import asn1crypto.pem
-    from certvalidator import ValidationContext, CertificateValidator
-
-    certfolder = Path(__file__).parent / "data" / "certs"
-    if datetime.datetime.now(datetime.UTC) > datetime.datetime(2026, 4, 1, 0, 0, 0, tzinfo=datetime.UTC):
-        # See G2→G3 migration plan: https://openpeppol.atlassian.net/wiki/spaces/RR/pages/4387602465/2025.06.17+PKI+Migration+Plan
-        cabundle = certfolder / ('ap-test-truststore-g3.pem' if test else 'ap-prod-truststore-g3.pem')
-    else:
-        cabundle = certfolder / ('ap-test-truststore-g2-g3.pem' if test else 'ap-prod-truststore-g2-g3.pem')
-    trust_roots = []
-    with open(cabundle, 'rb') as f:
-        for _, _, der_bytes in asn1crypto.pem.unarmor(f.read(), multiple=True):
-            trust_roots.append(der_bytes)
-
-    context = ValidationContext(
-        allow_fetching=True,
-        trust_roots=trust_roots,
-        revocation_mode="hard-fail",
-    )
-    validator = CertificateValidator(cert, validation_context=context)
-    validator.validate_usage(
-        key_usage={"key_encipherment", "digital_signature"},
-        extended_key_usage={"client_auth"},
-        extended_optional=False,
-    )
 
 
 def send_peppol_document(
@@ -121,6 +106,9 @@ def send_peppol_document(
     timeout: int=20,
     dryrun: bool=False,
     user_agent: str="peppol-py",
+    unique_id: str=None,
+    mls_receiver: str=None,
+    mls_type: str=None,
 ) -> dict:
     """
     Send a peppol document. Returned is a dictionary of information you need to record to later send reports to Peppol.
@@ -152,6 +140,12 @@ def send_peppol_document(
                        Return value will be a tuple of ``body, header, stats``.
 
     ``user_agent`` (str): Specify to replace the default user agent (peppol-py) sent on HTTP connections.
+
+    ``unique_id`` (str): Unique ID (e.g. uuid4) to use as the identifier in the SBDH
+
+    ``mls_receiver`` (str): Non-default Peppol ID to receive MLS messages at, see https://docs.peppol.eu/edelivery/guidelines/mls/SPOG%20on%20MLS%201.0.0%202026-07-02.pdf for valid options
+
+    ``mls_type`` (str): Non-default MLS receiving mode, must be `"ALWAYS_SEND"` or `"FAILURE_ONLY"`
     """
     document_xml = etree.fromstring(document_content)
     #print(etree.tostring(document_xml, pretty_print=True).decode())
@@ -175,7 +169,7 @@ def send_peppol_document(
 
     utc_timestamp = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).isoformat()
 
-    document_content, document_xml = wrap_ubl_in_peppol_standard_business_document_header(document_xml, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id)
+    document_content, document_xml = wrap_ubl_in_peppol_standard_business_document_header(document_xml, utc_timestamp, unique_id, document_type, process_type, sender_id, sender_country, receiver_id, mls_receiver, mls_type)
 
     transport_profile, endpoint_url, receiver_cert = get_service_info_for_participant_from_smp(receiver_id, document_type, test_environment=test_environment, timeout=timeout, user_agent=user_agent)
 
@@ -187,10 +181,10 @@ def send_peppol_document(
 
     with open(certfile, 'rb') as sender_certfile_f:
         sender_cert = sender_certfile_f.read()
-    service_provider_id = get_common_name_from_certificate(sender_cert)
+    service_provider_id, _ = get_common_name_country_from_pem_certificate(sender_cert)
 
     validate_certificate(receiver_cert, test_environment)
-    to_party_id = get_common_name_from_certificate(receiver_cert)
+    to_party_id, _ = get_common_name_country_from_pem_certificate(receiver_cert)
 
     stats = {
         'timestamp': utc_timestamp,

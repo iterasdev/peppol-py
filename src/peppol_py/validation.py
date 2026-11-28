@@ -89,7 +89,7 @@ def convert_schematron_file_to_xsl_file(input_sch_file, output_xsl_file, schxslt
     # Schematron file to a regular .xls file.
     #
     # E.g. in a shell:
-    # from utils.sendpeppol import convert_schematron_file_to_xsl_file
+    # from peppol_py.validation import convert_schematron_file_to_xsl_file
     # cd utils/sendpeppol-schematron
     # convert_schematron_file_to_xsl_file('PEPPOL-EN16931-UBL.sch', 'PEPPOL-EN16931-UBL.xsl', 'schxslt-1.9.5/')
 

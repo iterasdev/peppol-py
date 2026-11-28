@@ -4,8 +4,9 @@ from lxml import etree
 from lxml.builder import ElementMaker
 
 from .exception import SendPeppolError, make_sendpeppol_error
+from .pki import get_common_name_country_from_certfile
 from .validation import validate_peppol_document
-from .sender import send_peppol_document, get_common_name_from_certificate
+from .sender import send_peppol_document
 
 PEPPOL_ORGANIZATION_ID_TYPES = {
     # https://docs.peppol.eu/edelivery/codelists/v9.3/Peppol%20Code%20Lists%20-%20Participant%20identifier%20schemes%20v9.3.json
@@ -116,11 +117,6 @@ def generate_organization_id(E, ns, id_name, organization_id, organization_id_ty
 
     return E(ns("cbc", id_name), org_id, **skip_none_kwargs({'schemeID': scheme_id}))
 
-def generate_common_name(certfile):
-    with open(certfile, 'rb') as sender_certfile_f:
-        sender_cert = sender_certfile_f.read()
-    return get_common_name_from_certificate(sender_cert)
-
 def generate_peppol_statistics_header(E, from_date, to_date, sender_common_name):
     return E('Header',
              E('ReportPeriod',
@@ -146,31 +142,36 @@ def render_peppol_end_user_statistics_xml(stats, sender_common_name):
                 E('ReceivingEndUsers', str(len(r))),
                 E('SendingOrReceivingEndUsers', str(len(s | r)))]
 
+    def merge_subsets(senders, receivers):
+        key_set = set(senders.keys()) | set(receivers.keys())
+        for k in key_set:
+            yield k, senders.get(k, set()), receivers.get(k, set())
+
     xml.append(E('FullSet',
-                 *generate_senders_and_receivers(stats['senders'])
+                 *generate_senders_and_receivers(stats['senders'], stats.get('receivers', set()))
                  ))
 
-    for country_code, senders in stats['senders_by_country'].items():
+    for country_code, senders, receivers in merge_subsets(stats['senders_by_country'], stats.get('receivers_by_country', {})):
         xml.append(E('Subset',
                      E('Key', country_code, metaSchemeID="CC", schemeID="EndUserCountry"),
-                     *generate_senders_and_receivers(senders),
+                     *generate_senders_and_receivers(senders, receivers),
                      type='PerEUC'))
 
-    for (document_type, country_code), senders in stats['senders_by_document_type_country'].items():
+    for (document_type, country_code), senders, receivers in merge_subsets(stats['senders_by_document_type_country'], stats.get('receivers_by_document_type_country', {})):
         xml.append(E('Subset',
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', country_code, metaSchemeID="CC", schemeID="EndUserCountry"),
-                     *generate_senders_and_receivers(senders),
+                     *generate_senders_and_receivers(senders, receivers),
                      type='PerDT-EUC'))
 
-    for (document_type, process_type), senders in stats['senders_by_document_type_process_type'].items():
+    for (document_type, process_type), senders, receivers in merge_subsets(stats['senders_by_document_type_process_type'], stats.get('receivers_by_document_type_process_type', {})):
         xml.append(E('Subset',
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
                      *generate_senders_and_receivers(senders),
                      type='PerDT-PR'))
 
-    for (document_type, process_type, country_code), senders in stats['senders_by_document_type_process_type_country'].items():
+    for (document_type, process_type, country_code), senders, receivers in merge_subsets(stats['senders_by_document_type_process_type_country'], stats.get('receivers_by_document_type_process_type_country', {})):
         xml.append(E('Subset',
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
@@ -190,28 +191,47 @@ def render_peppol_transaction_statistics_xml(stats, certfile):
             generate_peppol_statistics_header(E, stats['from_date'], stats['to_date'], certfile),
             xmlns='urn:fdc:peppol:transaction-statistics-report:1.0')
 
+    def merge_counters(incoming, outgoing):
+        key_set = set(incoming.keys()) | set(outgoing.keys())
+        for k in key_set:
+            yield k, incoming.get(k, 0), outgoing.get(k, 0)
+
     xml.append(E('Total',
-                 E('Incoming', '0'),
+                 E('Incoming', str(stats.get('incoming', 0))),
                  E('Outgoing', str(stats['outgoing']))
                  ))
 
-    for transport_profile, outgoing in stats['outgoing_by_transport_profile'].items():
+    for transport_profile, outgoing, incoming in  merge_counters(stats['outgoing_by_transport_profile'], stats.get('incoming_by_transport_profile', {})):
         xml.append(E('Subtotal',
                      E('Key', transport_profile, metaSchemeID="TP", schemeID="Peppol"),
-                     E('Incoming', '0'),
+                     E('Incoming', str(incoming)),
                      E('Outgoing', str(outgoing)),
                      type='PerTP'))
 
-    for (receiver_common_name, document_type, process_type), outgoing in stats['outgoing_by_receiver_common_name_document_type_process_type'].items():
+    for (receiver_common_name, document_type, process_type), outgoing, incoming in merge_counters(stats['outgoing_by_receiver_common_name_document_type_process_type'], stats.get('incoming_by_sender_common_name_document_type_process_type', {})):
         xml.append(E('Subtotal',
                      E('Key', receiver_common_name, metaSchemeID="SP", schemeID="CertSubjectCN"),
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
-                     E('Incoming', '0'),
+                     E('Incoming', str(incoming)),
                      E('Outgoing', str(outgoing)),
                      type='PerSP-DT-PR'))
 
-    # we don't output PerSP-DT-CC as we're only sending
+    if 'incoming_by_sender_common_name_document_type_process_type_countries' in stats:
+        for (receiver_common_name, document_type, process_type, sender_cc, receiver_cc), incoming in stats['incoming_by_sender_common_name_document_type_process_type_countries'].items():
+            """
+            https://docs.peppol.eu/edelivery/specs/reporting/tsr/bis/
+            "This subtotal can only be counted by receiving SPs (C3), because only those have the full data available. The outgoing count in this subtotal MUST always be 0."
+            """
+            xml.append(E('Subtotal',
+                         E('Key', receiver_common_name, metaSchemeID="SP", schemeID="CertSubjectCN"),
+                         E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
+                         E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
+                         E('Key', sender_cc, metaSchemeID="CC", schemeID="SenderCountry"),
+                         E('Key', receiver_cc, metaSchemeID="CC", schemeID="ReceiverCountry"),
+                         E('Incoming', str(incoming)),
+                         E('Outgoing', '0'),
+                         type='PerSP-DT-PR-CC'))
 
     return etree.tostring(xml, xml_declaration=True, encoding='UTF-8', method='xml')
 
@@ -238,14 +258,27 @@ def send_peppol_statistics(
     aggr_stats = {
       'from_date': <DATETIME>,
       'to_date': <DATETIME>,
+      # Provider-to-provider statistics
+      # Note that MLS messages should be included here!
       'outgoing': <NUM>,
       'outgoing_by_transport_profile': { transport_profile: <NUM> },
       'outgoing_by_receiver_common_name_document_type_process_type': { (receiver_common_name, document_type, process_type): <NUM> },
+      'incoming': <NUM>,
+      'incoming_by_transport_profile': { transport_profile: <NUM> },
+      'incoming_by_sender_common_name_document_type_process_type': { (sender_common_name, document_type, process_type): <NUM> },
+      'incoming_by_sender_common_name_document_type_process_type_countries': { (sender_common_name, document_type, process_type, sender_cc, receiver_cc): <NUM> },
+      # End-user statistics
+      # Note that MLS messages have no end-user and should not be included here!
       'senders': <SET_OF_IDS>,
+      'receivers': <SET_OF_IDS>,
       'senders_by_country': { sender_country: <SET_OF_IDS> },
       'senders_by_document_type_country': { (document_type, country): <SET_OF_IDS> },
       'senders_by_document_type_process_type': { (document_type, process_type): <SET_OF_IDS> },
       'senders_by_document_type_process_type_country': { (document_type, process_type, sender_country): <SET_OF_IDS> }
+      'receivers_by_country': { receiver_country: <SET_OF_IDS> },
+      'receivers_by_document_type_country': { (document_type, country): <SET_OF_IDS> },
+      'receivers_by_document_type_process_type': { (document_type, process_type): <SET_OF_IDS> },
+      'receivers_by_document_type_process_type_country': { (document_type, process_type, receiver_country): <SET_OF_IDS> }
     }
     ```
 
@@ -263,7 +296,7 @@ def send_peppol_statistics(
 
     ``receiver_id`` (str): Receiver participant, defaults to the OpenPeppol organization
     """
-    sender_common_name = generate_common_name(certfile)
+    sender_common_name, _ = get_common_name_country_from_certfile(certfile)
     end_user_xml = render_peppol_end_user_statistics_xml(aggr_stats, sender_common_name)
     transaction_xml = render_peppol_transaction_statistics_xml(aggr_stats, sender_common_name)
 

@@ -42,8 +42,6 @@ def receive_as4(headers, body, certfile, keyfile, password, xmlsec_path, test_en
 
     Source: https://docs.peppol.eu/edelivery/guidelines/mls/SPOG%20on%20MLS%201.0.0%202026-07-02.pdf
     """
-    # TODO: eDelivery Test Service
-    # TODO: eDelivery ReceptionAwareness / duplicate detection
     try:
         messaging_info, payload, signature_references = unpack_as4_message(
             headers=headers,

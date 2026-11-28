@@ -364,6 +364,26 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
         raise InvalidAS4MessageError("Receiver in XML does not mach our certificate name", "EBMS:0103",
                                      messaging_meta['message_id'])
 
+    if len(plaintext_docs) != 1:
+        raise InvalidAS4MessageError("Currently only one document per transmission is supported", "EBMS:0004",
+                                     messaging_meta['message_id'])
+    document = list(plaintext_docs.values())[0]
+
+    if messaging_meta['service'] == "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service":
+        """
+        https://docs.oasis-open.org/ebxml-msg/ebms/v3.0/core/os/ebms_core-3.0-spec-os.pdf
+        "When the value of this element is http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test, then the
+        eb:Service element MUST have the value http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service.
+        Such a value for the eb:Action element only indicates that the user message is sent for testing purposes and
+        does not require any specific handling by the MSH" (5.2.2.9)
+        """
+        if messaging_meta['action'] != "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test"
+            raise InvalidAS4MessageError("Invalid service combination", "EBMS:0001",
+                                         messaging_meta['message_id'])
+
+        # Test call, do not call callbacks.
+        return messaging_meta, document, signature_references
+
     """
     https://docs.peppol.eu/edelivery/as4/specification/#_feedback_when_receiver_is_not_serviced
     "When an Access Point receives a business document, it SHOULD check whether it services the addressed participant
@@ -374,11 +394,12 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
     send back an ebMS Error."
     """
     if not accept_meta_callback(messaging_meta):
-        raise InvalidAS4MessageError("Documents of this type are not accepted for this recipient", "EBMS:0004",
-                                     messaging_meta['message_id'])
-
-    if len(plaintext_docs) != 1:
-        raise InvalidAS4MessageError("Currently only one document per transmission is supported", "EBMS:0004",
+        """
+        https://docs.oasis-open.org/ebxml-msg/ebms/v3.0/core/os/ebms_core-3.0-spec-os.pdf
+        "If the value of either the Service or Action element is unrecognized by the Receiving MSH, then it MUST
+        report a "ValueNotRecognized" error of severity "error"."
+        """
+        raise InvalidAS4MessageError("Documents of this type are not accepted for this recipient", "EBMS:0001",
                                      messaging_meta['message_id'])
 
     """
@@ -389,8 +410,12 @@ def unpack_as4_message(headers: dict, body: bytes, certfile, keyfile, password, 
     that defines the XML schema definition (XSD) that the XML document is expected to conform to. The mapping from AS4
     headers including eb:Service and eb:Action to XSDs SHOULD be unique, allowing Receivers to validate XML documents
     using a specific XML schema. Note that there is no requirement that any XML schema validation is done by the AS4 MSH."
+    
+    Indeed, it seems to be not advisable for some reason:
+    
+    https://docs.peppol.eu/edelivery/guidelines/mls/SPOG%20on%20MLS%201.0.0%202026-07-02.pdf
+    "Erroneous MLS messages MUST NOT be rejected on the transport layer (AS4)." (6.3.3)
     """
-    document = list(plaintext_docs.values())[0]
     if not accept_document_callback(messaging_meta, document):
         raise InvalidAS4MessageError("Document content cannot be accepted",
                                      messaging_meta['message_id'])

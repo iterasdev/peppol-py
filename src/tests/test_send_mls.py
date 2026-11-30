@@ -163,7 +163,7 @@ def dryrun_send(tmp_path, common_name='PDK000592', **kwargs):
            return_value=(b'body', {}),
        ) as as4_builder:
         _, _, stats = send_peppol_document(
-            SAMPLE_INVOICE.read_bytes(), 'xmlsec1', 'key.pem', '', str(cert_file),
+            SAMPLE_INVOICE.read_bytes(), 'key.pem', '', str(cert_file),
             document_type_version='2.1', dryrun=True, **kwargs,
         )
 
@@ -220,7 +220,7 @@ def test_send_rejects_invalid_mls_options_before_any_network_call():
     with patch('peppol_py.sender.get_service_info_for_participant_from_smp') as smp_lookup:
         with pytest.raises(ValueError):
             send_peppol_document(
-                SAMPLE_INVOICE.read_bytes(), 'xmlsec1', 'key.pem', '', 'cert.pem',
+                SAMPLE_INVOICE.read_bytes(), 'key.pem', '', 'cert.pem',
                 mls_to='0242:987654-TEST',
             )
     smp_lookup.assert_not_called()
@@ -241,7 +241,6 @@ def self_signed_cert(tmp_path):
     return key, cert
 
 
-@pytest.mark.skipif(shutil.which('xmlsec1') is None, reason='xmlsec1 binary not available')
 def test_message_id_ends_up_in_signed_as4_message(self_signed_cert):
     """Build a real signed and encrypted AS4 message and check the ids are in it."""
     key, cert = self_signed_cert
@@ -251,7 +250,7 @@ def test_message_id_ends_up_in_signed_as4_message(self_signed_cert):
     body, headers = get_headers_and_body_for_posting_as4_document(
         etree.tostring(sbdh), sbdh, TIMESTAMP, 'doctype', INVOICE_PROCESS_TYPE,
         '0096:PDK000592', '9922:NGTBCNTRLP1001', 'PNO000063',
-        'xmlsec1', str(key), '', cert_bytes, cert_bytes, 'PDK000592',
+        str(key), '', cert_bytes, cert_bytes, 'PDK000592',
         message_id='test-message-id@example.com',
     )
 

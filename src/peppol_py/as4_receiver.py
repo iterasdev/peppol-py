@@ -34,7 +34,7 @@ from typing import Callable, Mapping, Optional
 import asn1crypto.pem
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from lxml import etree
@@ -44,7 +44,7 @@ from .constants import ENV_NS, WSSE_NS, WSU_NS
 from .sender import get_common_name_from_certificate, validate_certificate
 from .wsse import (
     DS_NS, ENC_NS, ENC11_NS, XML_CANONICAL_C14N, WSS_ATTACHMENT_SIGNATURE_TRANSFORM,
-    sign_as4_envelope_and_body,
+    load_private_key, sign_as4_envelope_and_body,
 )
 from .xmlhelpers import get_element_maker
 
@@ -677,8 +677,7 @@ def decrypt_session_key(encrypted_key, keyfile, keyfile_password):
     if digest is None or mgf is None:
         raise AS4Error('EBMS:0102', 'Unsupported RSA-OAEP parameters')
 
-    with open(keyfile, 'rb') as f:
-        private_key = serialization.load_pem_private_key(f.read(), keyfile_password.encode() if keyfile_password else None)
+    private_key = load_private_key(keyfile, keyfile_password)
 
     cipher_value = base64.b64decode(''.join((encrypted_key.findtext(f'{{{ENC_NS}}}CipherData/{{{ENC_NS}}}CipherValue') or '').split()))
     try:

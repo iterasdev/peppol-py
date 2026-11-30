@@ -192,7 +192,7 @@ def test_send_statistics_passes_mls_options_and_returns_send_results(aggr_stats)
          patch('peppol_py.statistics.send_peppol_document', side_effect=send_results) as send:
         results = send_peppol_statistics(
             aggr_stats, {'id': 'PDK000592', 'type': 'DK:P', 'country': 'DK'},
-            'xmlsec1', 'key.pem', '', 'cert.pem', test_environment=True,
+            'key.pem', '', 'cert.pem', test_environment=True,
             mls_type='ALWAYS_SEND', mls_to='0242:000592-MLS.reporting',
         )
 

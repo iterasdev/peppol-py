@@ -12,7 +12,7 @@ from peppol_py import (
 )
 from peppol_py.as4_sender import get_headers_and_body_for_posting_as4_document
 from peppol_py.sender import wrap_ubl_in_peppol_standard_business_document_header
-from tests.test_as4_receiver import make_access_point, python_encrypt_as4_document
+from tests.test_as4_receiver import make_access_point
 
 TESTS_DIR = Path(__file__).parent
 MLS_POSITIVE = TESTS_DIR / 'data' / 'mls_positive.xml'
@@ -183,10 +183,9 @@ def send_mls(c3, c2, mls_path=MLS_POSITIVE, sbdh_sender='0242:000063', sbdh_rece
     root = etree.fromstring(mls_content or mls_path.read_bytes())
     content, sbdh = wrap_ubl_in_peppol_standard_business_document_header(
         root, '2025-02-05T23:07:22+00:00', document_type, process_type, sbdh_sender, 'NO', sbdh_receiver)
-    with patch('peppol_py.as4_sender.encrypt_as4_document', python_encrypt_as4_document()):
-        body, headers = get_headers_and_body_for_posting_as4_document(
-            content, sbdh, '2025-02-05T23:07:22+00:00', document_type, process_type, sbdh_sender, sbdh_receiver,
-            c2.cn, 'xmlsec1', c3.keyfile, '', c3.cert, c2.cert, c3.cn, message_id='mls-1@c3.example.com')
+    body, headers = get_headers_and_body_for_posting_as4_document(
+        content, sbdh, '2025-02-05T23:07:22+00:00', document_type, process_type, sbdh_sender, sbdh_receiver,
+        c2.cn, c3.keyfile, '', c3.cert, c2.cert, c3.cn, message_id='mls-1@c3.example.com')
 
     received = []
     response = handle_as4_request(body, headers, c2.keyfile, '', c2.certfile, on_message=received.append,

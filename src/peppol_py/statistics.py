@@ -248,7 +248,6 @@ def render_peppol_transaction_statistics_xml(stats, sender_common_name):
 def send_peppol_statistics(
     aggr_stats: dict,
     our_endpoint: dict,
-    xmlsec_path: str,
     keyfile: str,
     password: str,
     certfile: str,
@@ -310,8 +309,6 @@ def send_peppol_statistics(
 
     ``our_endpoint`` (dict) should look like this: ``{ "id": "PDK000592", "type": "DK:P", "country": "DK" }``
 
-    ``xmlsec_path`` (str): specifies the path to a xmlsec 1.3 or higher binary.
-
     ``keyfile`` (str): the path to the private key of the sender.
 
     ``password`` (str): the password for the private key of the sender.
@@ -345,7 +342,7 @@ def send_peppol_statistics(
         try:
             results.append(
                 send_peppol_document(
-                    xml, xmlsec_path, keyfile, password, certfile, sender_id=sender_id, receiver_id=receiver_id, sender_country=our_endpoint['country'], test_environment=test_environment, timeout=20,
+                    xml, keyfile, password, certfile, sender_id=sender_id, receiver_id=receiver_id, sender_country=our_endpoint['country'], test_environment=test_environment, timeout=20,
                     mls_type=mls_type, mls_to=mls_to,
                 )
             )

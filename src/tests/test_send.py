@@ -1,8 +1,8 @@
 """
 Unit tests for send_peppol_document and its helpers.
 
-These tests mock the network and crypto layers so they run without xmlsec,
-real certificates, or a live Peppol network.
+These tests mock the network and crypto layers so they run without real
+certificates or a live Peppol network.
 """
 import uuid
 from pathlib import Path
@@ -86,7 +86,7 @@ def test_send_raises_on_smp_not_found():
     ):
         with pytest.raises(SendPeppolError) as exc_info:
             send_peppol_document(
-                SAMPLE_INVOICE.read_bytes(), 'xmlsec1', 'key.pem', '', 'cert.pem',
+                SAMPLE_INVOICE.read_bytes(), 'key.pem', '', 'cert.pem',
             )
     assert exc_info.value.code == 'not-found-in-smp'
 
@@ -98,7 +98,7 @@ def test_send_raises_when_endpoint_url_missing():
     ):
         with pytest.raises(SendPeppolError) as exc_info:
             send_peppol_document(
-                SAMPLE_INVOICE.read_bytes(), 'xmlsec1', 'key.pem', '', 'cert.pem',
+                SAMPLE_INVOICE.read_bytes(), 'key.pem', '', 'cert.pem',
             )
     assert exc_info.value.code == 'not-found-in-smp'
 
@@ -110,7 +110,7 @@ def test_send_raises_when_receiver_cert_missing():
     ):
         with pytest.raises(SendPeppolError) as exc_info:
             send_peppol_document(
-                SAMPLE_INVOICE.read_bytes(), 'xmlsec1', 'key.pem', '', 'cert.pem',
+                SAMPLE_INVOICE.read_bytes(), 'key.pem', '', 'cert.pem',
             )
     assert exc_info.value.code == 'not-found-in-smp'
 
@@ -133,7 +133,7 @@ def test_send_dryrun_returns_body_headers_stats(tmp_path):
        ):
         result = send_peppol_document(
             SAMPLE_INVOICE.read_bytes(),
-            'xmlsec1', 'key.pem', '', str(cert_file),
+            'key.pem', '', str(cert_file),
             document_type_version='2.1',
             dryrun=True,
         )
@@ -172,7 +172,7 @@ def test_send_temporary_server_error_propagates(tmp_path):
         with pytest.raises(SendPeppolError) as exc_info:
             send_peppol_document(
                 SAMPLE_INVOICE.read_bytes(),
-                'xmlsec1', 'key.pem', '', str(cert_file),
+                'key.pem', '', str(cert_file),
             )
 
     assert exc_info.value.code == 'server-error'

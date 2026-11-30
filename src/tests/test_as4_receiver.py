@@ -2,16 +2,11 @@
 Tests for the AS4 receiver.
 
 Messages are built with our own sender, so these are round trips: sender ->
-handle_as4_request -> receipt -> sender's receipt check. The xmlsec1 binary
-used for encryption by the sender is replaced by an equivalent Python
-implementation so the tests run without it, and one test uses the real binary.
+handle_as4_request -> receipt -> sender's receipt check.
 """
 import base64
 import datetime
-import gzip
-import hashlib
 import os
-import shutil
 from collections import namedtuple
 from pathlib import Path
 from unittest.mock import patch
@@ -19,8 +14,7 @@ from unittest.mock import patch
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from lxml import etree
 
@@ -30,6 +24,7 @@ from peppol_py.as4_receiver import (
     canonicalize_for_reference, verify_signature_value, get_signing_certificate,
 )
 from peppol_py.as4_sender import get_headers_and_body_for_posting_as4_document, post_edelivery_as4_document
+from peppol_py.wsse import encrypt_as4_document
 from peppol_py.sender import get_document_type_from_ubl, wrap_ubl_in_peppol_standard_business_document_header
 
 TESTS_DIR = Path(__file__).parent
@@ -76,23 +71,10 @@ def receiver(tmp_path_factory):
     return make_access_point(tmp_path_factory.mktemp('receiver'), 'PNO000063')
 
 
-def python_encrypt_as4_document(tamper_ciphertext=False):
-    """Same output as wsse.encrypt_as4_document (xmlsec1 binary): RSA-OAEP-SHA256 / MGF1-SHA256 key transport
-    and AES-128-GCM with the 12 byte IV prepended and the tag appended."""
-    def encrypt(document_content, receiver_cert, xmlsec_path):
-        gzipped = gzip.compress(document_content)
-        gzipped_hash = base64.b64encode(hashlib.sha256(gzipped).digest()).decode()
-
-        session_key = AESGCM.generate_key(bit_length=128)
-        iv = os.urandom(12)
-        ciphertext = iv + AESGCM(session_key).encrypt(iv, gzipped, None)
-        if tamper_ciphertext:
-            ciphertext = ciphertext[:-1] + bytes([ciphertext[-1] ^ 1])
-
-        public_key = x509.load_pem_x509_certificate(receiver_cert).public_key()
-        encrypted_key = public_key.encrypt(session_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-        return base64.b64encode(encrypted_key).decode(), ciphertext, gzipped_hash
-    return encrypt
+def tampering_encrypt_as4_document(document_content, receiver_cert):
+    """Our sender's encryption, with the last byte of the ciphertext (part of the GCM tag) flipped."""
+    cipher_value, ciphertext, gzipped_hash = encrypt_as4_document(document_content, receiver_cert)
+    return cipher_value, ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]), gzipped_hash
 
 
 def make_sbdh(**overrides):
@@ -110,10 +92,10 @@ def make_sbdh(**overrides):
 def build_message(sender, receiver, message_id='msg-1@example.com', sbdh=None, encrypt=None,
                   original_sender=SENDER_ID, final_recipient=RECEIVER_ID, to_party_id=None):
     content, sbdh_xml, doc_type = sbdh or make_sbdh()
-    with patch('peppol_py.as4_sender.encrypt_as4_document', encrypt or python_encrypt_as4_document()):
+    with patch('peppol_py.as4_sender.encrypt_as4_document', encrypt or encrypt_as4_document):
         return get_headers_and_body_for_posting_as4_document(
             content, sbdh_xml, TIMESTAMP, doc_type, PROCESS_TYPE, original_sender, final_recipient,
-            to_party_id or receiver.cn, 'xmlsec1', sender.keyfile, '', sender.cert, receiver.cert, sender.cn,
+            to_party_id or receiver.cn, sender.keyfile, '', sender.cert, receiver.cert, sender.cn,
             message_id=message_id,
         )
 
@@ -239,17 +221,6 @@ def test_header_lookup_is_case_insensitive(sender, receiver):
     assert response.error is None and len(received) == 1
 
 
-@pytest.mark.skipif(shutil.which('xmlsec1') is None, reason='xmlsec1 binary not available')
-def test_receives_document_encrypted_with_real_xmlsec(sender, receiver):
-    from peppol_py.wsse import encrypt_as4_document
-    content, sbdh_xml, doc_type = make_sbdh()
-    body, headers = build_message(sender, receiver, sbdh=(content, sbdh_xml, doc_type), encrypt=encrypt_as4_document)
-
-    response, received = receive(receiver, body, headers)
-    assert response.error is None
-    assert received[0].payload == content
-
-
 # --- duplicates ------------------------------------------------------------------
 
 def test_duplicate_gets_receipt_without_redelivery(sender, receiver):
@@ -330,7 +301,7 @@ def test_unexpected_application_error_is_delivery_failure(sender, receiver):
 
 
 def test_ebms_errors_use_http_200(sender, receiver):
-    body, headers = build_message(sender, receiver, encrypt=python_encrypt_as4_document(tamper_ciphertext=True))
+    body, headers = build_message(sender, receiver, encrypt=tampering_encrypt_as4_document)
     response, _ = receive(receiver, body, headers)
     assert response.error.error_code == 'EBMS:0102'
     assert response.status_code == 200
@@ -353,7 +324,7 @@ def test_rejects_tampered_messaging_header(sender, receiver):
 
 
 def test_rejects_tampered_payload(sender, receiver):
-    body, headers = build_message(sender, receiver, encrypt=python_encrypt_as4_document(tamper_ciphertext=True))
+    body, headers = build_message(sender, receiver, encrypt=tampering_encrypt_as4_document)
     response, received = receive(receiver, body, headers)
     assert received == []
     assert response.error.error_code == 'EBMS:0102'

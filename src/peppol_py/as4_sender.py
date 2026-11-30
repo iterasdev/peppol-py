@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 # happens when the same prepared body is posted again.
 PHASE4_DUPLICATE_ERROR_CODE = 'EBMS:4001'
 
-def get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=None):
-    message, gzip, attachment_id = make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=message_id)
+def get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=None):
+    message, gzip, attachment_id = make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=message_id)
 
     related = MIMEMultipart('related', type='application/soap+xml')
 
@@ -93,9 +93,9 @@ def post_edelivery_as4_document(endpoint_url, body, headers, timeout, user_agent
 
     raise e
 
-def make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, xmlsec_path, keyfile, password, sender_cert, receiver_cert, service_provider_id, message_id=None):
+def make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, keyfile, password, sender_cert, receiver_cert, service_provider_id, message_id=None):
 
-    cipher_value, encrypted_gzipped_content, document_hash = encrypt_as4_document(document_content, receiver_cert, xmlsec_path)
+    cipher_value, encrypted_gzipped_content, document_hash = encrypt_as4_document(document_content, receiver_cert)
 
     attachment_id, envelope, messaging, body = generate_as4_envelope(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, service_provider_id, message_id=message_id)
 

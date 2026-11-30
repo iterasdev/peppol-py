@@ -166,7 +166,6 @@ def validate_certificate(cert, test):
 
 def send_peppol_document(
     document_content: bytes,
-    xmlsec_path: str,
     keyfile: str,
     keyfile_password: str,
     certfile: str,
@@ -185,8 +184,6 @@ def send_peppol_document(
     Send a peppol document. Returned is a dictionary of information you need to record to later send reports to Peppol.
 
     ``document_content`` (bytes): document to send. Note the standard business header will automatically be added.
-
-    ``xmlsec_path`` (str): specifies the path to a xmlsec 1.3 or higher binary.
 
     ``keyfile`` (str): the path to the private key of the sender.
 
@@ -285,7 +282,7 @@ def send_peppol_document(
         'as4_message_id': message_id,
     }
 
-    body, headers = get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=message_id)
+    body, headers = get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=message_id)
 
     if dryrun:
         return body, headers, stats

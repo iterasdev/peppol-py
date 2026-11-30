@@ -472,6 +472,80 @@ def test_rejects_sbdh_document_type_not_matching_action(sender, receiver):
     assert 'Action' in response.error.description
 
 
+# --- ebMS test messages ------------------------------------------------------------
+
+TEST_SERVICE = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service'
+TEST_ACTION = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test'
+
+
+def build_test_message(sender, receiver, service=TEST_SERVICE, action=TEST_ACTION, without_payload=False):
+    """Build a message with our sender, changing the CollaborationInfo before it is signed."""
+    from peppol_py import as4_sender
+
+    def envelope_with_test_service(*args, **kwargs):
+        attachment_id, envelope, messaging, body = as4_sender_generate_as4_envelope(*args, **kwargs)
+        collaboration_info = messaging.find(f'.//{EB}CollaborationInfo')
+        service_element = collaboration_info.find(f'{EB}Service')
+        service_element.text = service
+        service_element.attrib.pop('type', None)
+        collaboration_info.find(f'{EB}Action').text = action
+        if without_payload:
+            payload_info = messaging.find(f'.//{EB}PayloadInfo')
+            payload_info.getparent().remove(payload_info)
+        return attachment_id, envelope, messaging, body
+
+    as4_sender_generate_as4_envelope = as4_sender.generate_as4_envelope
+    with patch('peppol_py.as4_sender.generate_as4_envelope', envelope_with_test_service):
+        return build_message(sender, receiver, message_id='ping@example.com')
+
+
+def test_test_message_gets_receipt_without_delivery(sender, receiver):
+    body, headers = build_test_message(sender, receiver)
+    duplicate_checks = []
+
+    response, received = receive(receiver, body, headers, is_duplicate=lambda m: duplicate_checks.append(m) or False)
+
+    assert received == [] and duplicate_checks == []
+    assert response.error is None and response.message is None
+    assert response.test_message is True
+    envelope = parse_response(response)
+    assert envelope.findtext(f'.//{EB}RefToMessageId') == 'ping@example.com'
+    assert envelope.find(f'.//{EB}Receipt') is not None
+    assert_signal_signed_by(envelope, receiver)
+
+
+def test_test_message_without_payload_gets_receipt(sender, receiver):
+    body, headers = build_test_message(sender, receiver, without_payload=True)
+    response, received = receive(receiver, body, headers)
+    assert received == [] and response.error is None and response.test_message is True
+
+
+def test_test_message_is_still_verified(sender, receiver):
+    body, headers = build_test_message(sender, receiver)
+
+    def reject(cert):
+        raise ValueError('not issued by the Peppol AP CA')
+
+    response, _ = receive(receiver, body, headers, validate_sender_certificate=reject)
+    assert response.error.error_code == 'EBMS:0101'
+    assert response.test_message is False
+
+
+def test_test_message_with_tampered_messaging_header_is_rejected(sender, receiver):
+    body, headers = build_test_message(sender, receiver)
+    body = body.replace(b'ping@example.com', b'pong@example.com', 1)
+    response, _ = receive(receiver, body, headers)
+    assert response.error.error_code == 'EBMS:0101'
+
+
+def test_test_action_requires_test_service(sender, receiver):
+    # Only the combination is a test message (ebMS Core 5.2.2.9), anything else is processed normally
+    body, headers = build_test_message(sender, receiver, service=PROCESS_TYPE)
+    response, received = receive(receiver, body, headers)
+    assert response.test_message is False
+    assert received == [] and response.error.error_code == 'EBMS:0003'
+
+
 # --- malformed requests --------------------------------------------------------------
 
 # Requests that cannot be parsed get HTTP 400, like phase4 does

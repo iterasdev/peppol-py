@@ -61,6 +61,10 @@ SOAP_CONTENT_TYPE = 'application/soap+xml; charset=UTF-8'
 
 # Larger than any Peppol document; protects against gzip bombs
 PEPPOL_TRANSPORT_PROFILE = 'peppol-transport-as4-v2_0'
+# ebMS 3.0 test messages (ebMS Core 5.2.2.9), which eDelivery AS4 1.14 (3.2.4) requires can be kept from the
+# business application
+TEST_SERVICE = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service'
+TEST_ACTION = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test'
 DEFAULT_MAX_PAYLOAD_SIZE = 200 * 1000 * 1000
 
 DIGEST_ALGORITHMS = {
@@ -189,6 +193,8 @@ class AS4Response:
     error: Optional[AS4Error] = None
     """The error returned to the sender, if any."""
     duplicate: bool = False
+    test_message: bool = False
+    """True for an ebMS test message, which got a receipt without being passed to ``on_message``."""
 
 
 def handle_as4_request(
@@ -217,6 +223,8 @@ def handle_as4_request(
     should store the message and return quickly, since the receipt is only sent when it returns. Raise
     ``AS4Error`` to reject the message, e.g. ``AS4Error.not_serviced()``. Any other exception is
     logged and returned to the sender as ``EBMS:0202`` DeliveryFailure without a receipt.
+    ``on_message`` is not called for ebMS test messages (Service and Action of ebMS Core 5.2.2.9). They are
+    verified like any other message and answered with a receipt, and the response has ``test_message`` set.
 
     ``is_duplicate`` (callable): optional, called with the AS4 MessageId. Return True if a message with
     this id was already received; the receipt is then sent again without calling ``on_message``.
@@ -250,6 +258,12 @@ def handle_as4_request(
             envelope, user_message, attachments, our_cert, keyfile, keyfile_password,
             validate_sender_certificate, max_payload_size, received_timestamp,
         )
+
+        if received is None:
+            logger.info('AS4 test message %s, sending receipt', user_message_id)
+            response = make_receipt_response(references, user_message_id, our_cert, keyfile, keyfile_password)
+            response.test_message = True
+            return response
 
         if is_duplicate is not None and is_duplicate(received.message_id):
             logger.info('Duplicate AS4 message %s, sending receipt again', received.message_id)
@@ -386,6 +400,7 @@ def find_user_message(envelope):
 
 def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, keyfile_password,
                        validate_sender_certificate, max_payload_size, received_timestamp):
+    """Returns the ``ReceivedAS4Message`` (None for an ebMS test message) and the signature references."""
     eb = f'{{{EB_NS}}}'
     header = envelope.find(f'{{{ENV_NS}}}Header')
     messaging = header.find(f'{eb}Messaging')
@@ -445,6 +460,14 @@ def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, k
     if not any(e is soap_body for e in signed_elements):
         raise AS4Error('EBMS:0101', 'SOAP Body is not covered by the signature')
 
+    service_element = user_message.find(f'{eb}CollaborationInfo/{eb}Service')
+    service = (service_element.text or '').strip() if service_element is not None else ''
+    action = (user_message.findtext(f'{eb}CollaborationInfo/{eb}Action') or '').strip()
+
+    # A test message is not delivered, so its payloads (if any) are neither decrypted nor checked
+    if service == TEST_SERVICE and action == TEST_ACTION:
+        return None, references
+
     part_infos = user_message.findall(f'{eb}PayloadInfo/{eb}PartInfo')
     if len(part_infos) != 1:
         raise AS4Error('EBMS:0004', f'Expected exactly one payload, got {len(part_infos)}')
@@ -479,10 +502,6 @@ def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, k
     final_recipient = message_properties.get('finalRecipient')
     if not original_sender or not final_recipient:
         raise AS4Error('EBMS:0009', 'Missing originalSender or finalRecipient message property')
-
-    service_element = user_message.find(f'{eb}CollaborationInfo/{eb}Service')
-    service = (service_element.text or '').strip() if service_element is not None else ''
-    action = (user_message.findtext(f'{eb}CollaborationInfo/{eb}Action') or '').strip()
 
     try:
         sbdh = etree.fromstring(payload, PARSER)

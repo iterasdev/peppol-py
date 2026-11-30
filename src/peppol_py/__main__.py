@@ -52,14 +52,15 @@ def main():
         with open(parsed_args.document, 'rb') as f:
             document_content = f.read()
 
+        # Unwrap before validating: the schematron expects the business document as the root element
+        if parsed_args.unwrap_sbh:
+            document_content = etree.tostring(etree.fromstring(document_content).find('./{*}Invoice'))
+
         errors = validate_peppol_document(document_content, parsed_args.schematron_path)
         if errors:
             for d in errors:
                 print(d)
             sys.exit(1)
-
-        if parsed_args.unwrap_sbh:
-            document_content = etree.tostring(etree.fromstring(document_content).find('./{*}Invoice'))
 
         try:
             stats = send_peppol_document(document_content, parsed_args.keyfile,

@@ -128,6 +128,13 @@ def generate_peppol_statistics_header(E, from_date, to_date, sender_common_name)
                E('EndDate', to_date.isoformat())),
              E('ReporterID', sender_common_name, schemeID='CertSubjectCN'))
 
+def merge_keys(*dicts):
+    seen = {}
+    for d in dicts:
+        for k in d:
+            seen.setdefault(k, None)
+    return list(seen)
+
 def render_peppol_end_user_statistics_xml(stats, sender_common_name):
     E = ElementMaker()
 
@@ -137,81 +144,104 @@ def render_peppol_end_user_statistics_xml(stats, sender_common_name):
             generate_peppol_statistics_header(E, stats['from_date'], stats['to_date'], sender_common_name),
             xmlns='urn:fdc:peppol:end-user-statistics-report:1.1')
 
-    def generate_senders_and_receivers(s, r=None):
-        if s is None:
-            s = set()
-        if r is None:
-            r = set()
+    def generate_senders_and_receivers(s, r):
         return [E('SendingEndUsers', str(len(s))),
                 E('ReceivingEndUsers', str(len(r))),
                 E('SendingOrReceivingEndUsers', str(len(s | r)))]
 
     xml.append(E('FullSet',
-                 *generate_senders_and_receivers(stats['senders'])
+                 *generate_senders_and_receivers(stats.get('senders', set()), stats.get('receivers', set()))
                  ))
 
-    for country_code, senders in stats['senders_by_country'].items():
+    def subsets(name):
+        senders = stats.get('senders_by_' + name, {})
+        receivers = stats.get('receivers_by_' + name, {})
+        for key in merge_keys(senders, receivers):
+            s = senders.get(key, set())
+            r = receivers.get(key, set())
+            # BR-EUSR-21: subsets without any end user MUST NOT be emitted
+            if s or r:
+                yield key, generate_senders_and_receivers(s, r)
+
+    for country_code, counts in subsets('country'):
         xml.append(E('Subset',
                      E('Key', country_code, metaSchemeID="CC", schemeID="EndUserCountry"),
-                     *generate_senders_and_receivers(senders),
+                     *counts,
                      type='PerEUC'))
 
-    for (document_type, country_code), senders in stats['senders_by_document_type_country'].items():
+    for (document_type, country_code), counts in subsets('document_type_country'):
         xml.append(E('Subset',
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', country_code, metaSchemeID="CC", schemeID="EndUserCountry"),
-                     *generate_senders_and_receivers(senders),
+                     *counts,
                      type='PerDT-EUC'))
 
-    for (document_type, process_type), senders in stats['senders_by_document_type_process_type'].items():
+    for (document_type, process_type), counts in subsets('document_type_process_type'):
         xml.append(E('Subset',
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
-                     *generate_senders_and_receivers(senders),
+                     *counts,
                      type='PerDT-PR'))
 
-    for (document_type, process_type, country_code), senders in stats['senders_by_document_type_process_type_country'].items():
+    for (document_type, process_type, country_code), counts in subsets('document_type_process_type_country'):
         xml.append(E('Subset',
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
                      E('Key', country_code, metaSchemeID="CC", schemeID="EndUserCountry"),
-                     *generate_senders_and_receivers(senders),
+                     *counts,
                      type='PerDT-PR-EUC'))
 
     return etree.tostring(xml, xml_declaration=True, encoding='UTF-8', method='xml')
 
 
-def render_peppol_transaction_statistics_xml(stats, certfile):
+def render_peppol_transaction_statistics_xml(stats, sender_common_name):
     E = ElementMaker()
 
     xml = E('TransactionStatisticsReport',
             E('CustomizationID', 'urn:fdc:peppol.eu:edec:trns:transaction-statistics-reporting:1.0'),
             E('ProfileID', 'urn:fdc:peppol.eu:edec:bis:reporting:1.0'),
-            generate_peppol_statistics_header(E, stats['from_date'], stats['to_date'], certfile),
+            generate_peppol_statistics_header(E, stats['from_date'], stats['to_date'], sender_common_name),
             xmlns='urn:fdc:peppol:transaction-statistics-report:1.0')
 
-    xml.append(E('Total',
-                 E('Incoming', '0'),
-                 E('Outgoing', str(stats['outgoing']))
-                 ))
+    def counts(incoming, outgoing):
+        return [E('Incoming', str(incoming)), E('Outgoing', str(outgoing))]
 
-    for transport_profile, outgoing in stats['outgoing_by_transport_profile'].items():
+    def subtotals(incoming_name, outgoing_name):
+        incoming = stats.get(incoming_name, {})
+        outgoing = stats.get(outgoing_name, {})
+        for key in merge_keys(incoming, outgoing):
+            yield key, counts(incoming.get(key, 0), outgoing.get(key, 0))
+
+    xml.append(E('Total', *counts(stats.get('incoming', 0), stats.get('outgoing', 0))))
+
+    for transport_profile, c in subtotals('incoming_by_transport_profile', 'outgoing_by_transport_profile'):
         xml.append(E('Subtotal',
                      E('Key', transport_profile, metaSchemeID="TP", schemeID="Peppol"),
-                     E('Incoming', '0'),
-                     E('Outgoing', str(outgoing)),
+                     *c,
                      type='PerTP'))
 
-    for (receiver_common_name, document_type, process_type), outgoing in stats['outgoing_by_receiver_common_name_document_type_process_type'].items():
+    # The SP key is the other Service Provider: C2 for incoming, C3 for outgoing (TSR 3.3.2)
+    for (common_name, document_type, process_type), c in subtotals(
+            'incoming_by_sender_common_name_document_type_process_type',
+            'outgoing_by_receiver_common_name_document_type_process_type'):
         xml.append(E('Subtotal',
-                     E('Key', receiver_common_name, metaSchemeID="SP", schemeID="CertSubjectCN"),
+                     E('Key', common_name, metaSchemeID="SP", schemeID="CertSubjectCN"),
                      E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
                      E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
-                     E('Incoming', '0'),
-                     E('Outgoing', str(outgoing)),
+                     *c,
                      type='PerSP-DT-PR'))
 
-    # we don't output PerSP-DT-CC as we're only sending
+    # Only the receiving SP knows both countries, so this subtotal only counts incoming (TSR 3.3.3)
+    for (common_name, document_type, process_type, sender_country, receiver_country), incoming in stats.get(
+            'incoming_by_sender_common_name_document_type_process_type_countries', {}).items():
+        xml.append(E('Subtotal',
+                     E('Key', common_name, metaSchemeID="SP", schemeID="CertSubjectCN"),
+                     E('Key', document_type, metaSchemeID="DT", schemeID="busdox-docid-qns"),
+                     E('Key', process_type, metaSchemeID="PR", schemeID="cenbii-procid-ubl"),
+                     E('Key', sender_country, metaSchemeID="CC", schemeID="SenderCountry"),
+                     E('Key', receiver_country, metaSchemeID="CC", schemeID="ReceiverCountry"),
+                     *counts(incoming, 0),
+                     type='PerSP-DT-PR-CC'))
 
     return etree.tostring(xml, xml_declaration=True, encoding='UTF-8', method='xml')
 
@@ -230,7 +260,7 @@ def send_peppol_statistics(
     """
     Send peppol statistics to the required reporting endpoint.
 
-    ``aggr_stats`` (dict) should look like this:
+    ``aggr_stats`` (dict) should look like this. Keys for a direction you have no messages for may be left out.
     ```
     document_type = 'urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1',
     process_type = 'urn:fdc:peppol.eu:2017:poacc:billing:01:1.0'
@@ -240,16 +270,43 @@ def send_peppol_statistics(
     aggr_stats = {
       'from_date': <DATETIME>,
       'to_date': <DATETIME>,
+
+      # Transaction statistics (TSR), counting MLS messages too
       'outgoing': <NUM>,
       'outgoing_by_transport_profile': { transport_profile: <NUM> },
       'outgoing_by_receiver_common_name_document_type_process_type': { (receiver_common_name, document_type, process_type): <NUM> },
+      'incoming': <NUM>,
+      'incoming_by_transport_profile': { transport_profile: <NUM> },
+      'incoming_by_sender_common_name_document_type_process_type': { (sender_common_name, document_type, process_type): <NUM> },
+      'incoming_by_sender_common_name_document_type_process_type_countries': { (sender_common_name, document_type, process_type, sender_country, receiver_country): <NUM> },
+
+      # End user statistics (EUSR), NOT counting MLS messages
       'senders': <SET_OF_IDS>,
       'senders_by_country': { sender_country: <SET_OF_IDS> },
       'senders_by_document_type_country': { (document_type, country): <SET_OF_IDS> },
       'senders_by_document_type_process_type': { (document_type, process_type): <SET_OF_IDS> },
-      'senders_by_document_type_process_type_country': { (document_type, process_type, sender_country): <SET_OF_IDS> }
+      'senders_by_document_type_process_type_country': { (document_type, process_type, sender_country): <SET_OF_IDS> },
+      'receivers': <SET_OF_IDS>,
+      'receivers_by_country': { receiver_country: <SET_OF_IDS> },
+      'receivers_by_document_type_country': { (document_type, country): <SET_OF_IDS> },
+      'receivers_by_document_type_process_type': { (document_type, process_type): <SET_OF_IDS> },
+      'receivers_by_document_type_process_type_country': { (document_type, process_type, receiver_country): <SET_OF_IDS> },
     }
     ```
+
+    The outgoing values come from the ``send_peppol_document`` results. The incoming values come from the
+    ``ReceivedAS4Message`` objects of ``handle_as4_request``: ``sender_common_name``, ``document_type``,
+    ``process_type``, ``transport_profile`` and ``country_c1``. Count only production messages that got an AS4
+    Receipt, and do not count the statistics reports themselves.
+
+    Every incoming message must also be counted in the ``..._countries`` subtotal (the sum must match
+    ``incoming``, BR-TSR-23). ``sender_country`` is ``country_c1``. ``receiver_country`` is the country of C4,
+    which only your application knows.
+
+    MLS messages are counted in the transaction statistics, as a separate document type, but not in the end user
+    statistics (SPOG on MLS 10). For a received MLS, ``sender_country`` is ``country_c1`` (the country of C3) and
+    ``receiver_country`` is your own country (SPOG on MLS 10.1). The MLS answers to your statistics reports are
+    counted as incoming in the next report.
 
     ``our_endpoint`` (dict) should look like this: ``{ "id": "PDK000592", "type": "DK:P", "country": "DK" }``
 

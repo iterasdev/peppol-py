@@ -204,6 +204,13 @@ An erroneous MLS must not be rejected on the AS4 layer, so
 ``parse_received_mls`` never raises on bad content: check ``mls.valid``
 and log ``mls.errors``. Only the first valid MLS for a document counts.
 
+Received messages, MLS included, must be counted as incoming in the
+transaction statistics. MLS messages are not counted in the end user
+statistics. ``ReceivedAS4Message`` carries the values needed
+(``sender_common_name``, ``document_type``, ``process_type``,
+``transport_profile`` and ``country_c1``). See
+``help(peppol_py.send_peppol_statistics)`` for how to aggregate them.
+
 See docstring or ``help(peppol_py.parse_received_mls)`` on a Python console for a full parameter description.
 
 ## Background

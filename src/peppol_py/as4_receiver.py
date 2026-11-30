@@ -60,6 +60,7 @@ DOCUMENT_TYPE_SCHEME = 'busdox-docid-qns'
 SOAP_CONTENT_TYPE = 'application/soap+xml; charset=UTF-8'
 
 # Larger than any Peppol document; protects against gzip bombs
+PEPPOL_TRANSPORT_PROFILE = 'peppol-transport-as4-v2_0'
 DEFAULT_MAX_PAYLOAD_SIZE = 200 * 1000 * 1000
 
 DIGEST_ALGORITHMS = {
@@ -167,6 +168,14 @@ class ReceivedAS4Message:
     """SBDH DocumentIdentification/InstanceIdentifier, referenced by an MLS for this document."""
     document_type: str
     process_type: str
+    country_c1: Optional[str]
+    """SBDH COUNTRY_C1 scope: the country of C1, or of C3 when this is an MLS (SPOG on MLS 9.3). None if
+    missing. Used as SenderCountry in the Transaction Statistics Report."""
+
+    @property
+    def transport_profile(self) -> str:
+        """The transport profile the message was received with, for the Transaction Statistics Report."""
+        return PEPPOL_TRANSPORT_PROFILE
 
 
 @dataclass
@@ -480,7 +489,7 @@ def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, k
     except etree.XMLSyntaxError as e:
         raise AS4Error('EBMS:0004', f'Payload is not a valid XML document: {e}')
 
-    instance_identifier, document_type, process_type = check_sbdh(sbdh, original_sender, final_recipient, action, service)
+    instance_identifier, document_type, process_type, country_c1 = check_sbdh(sbdh, original_sender, final_recipient, action, service)
 
     received = ReceivedAS4Message(
         message_id=user_message.findtext(f'{eb}MessageInfo/{eb}MessageId').strip(),
@@ -501,6 +510,7 @@ def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, k
         instance_identifier=instance_identifier,
         document_type=document_type,
         process_type=process_type,
+        country_c1=country_c1,
     )
     return received, references
 
@@ -672,7 +682,8 @@ def gunzip(data, max_size):
 
 
 def check_sbdh(sbdh, original_sender, final_recipient, action, service):
-    """Check that the SBDH matches the AS4 headers. Returns instance identifier, document type and process type."""
+    """Check that the SBDH matches the AS4 headers. Returns instance identifier, document type, process type and
+    COUNTRY_C1 (None if missing)."""
     s = f'{{{SBDH_NS}}}'
     if sbdh.tag != f'{s}StandardBusinessDocument':
         raise AS4Error('EBMS:0004', 'Payload is not a Standard Business Document')
@@ -713,7 +724,12 @@ def check_sbdh(sbdh, original_sender, final_recipient, action, service):
     if service != process_type:
         raise AS4Error('EBMS:0003', f'AS4 Service {service} does not match the SBDH process {process_type}')
 
-    return instance_identifier, document_type, process_type
+    # Not checked: a missing COUNTRY_C1 is a content problem, and an erroneous MLS must not be rejected on the
+    # AS4 layer (SPOG on MLS 6.3.3)
+    country_c1_scope = scopes.get('COUNTRY_C1')
+    country_c1 = (country_c1_scope.findtext(f'{s}InstanceIdentifier') or '').strip() if country_c1_scope is not None else ''
+
+    return instance_identifier, document_type, process_type, country_c1 or None
 
 
 ### RESPONSES ###

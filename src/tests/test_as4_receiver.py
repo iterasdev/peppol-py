@@ -185,6 +185,8 @@ def test_receives_document_sent_by_our_sender(sender, receiver):
     assert message.instance_identifier == INSTANCE_IDENTIFIER
     assert message.document_type == doc_type
     assert message.process_type == PROCESS_TYPE
+    assert message.country_c1 == 'DK'
+    assert message.transport_profile == 'peppol-transport-as4-v2_0'
     assert message.action == 'busdox-docid-qns::' + doc_type
     assert message.service == PROCESS_TYPE
     assert message.service_type == 'cenbii-procid-ubl'
@@ -448,6 +450,18 @@ def test_participant_ids_are_compared_case_insensitively(sender, receiver):
     body, headers = build_message(sender, receiver, sbdh=make_sbdh(receiver_id=RECEIVER_ID.lower()))
     response, received = receive(receiver, body, headers)
     assert response.error is None and len(received) == 1
+
+
+def test_missing_country_c1_is_accepted(sender, receiver):
+    # A missing COUNTRY_C1 is a content problem, and an erroneous MLS must not be rejected on the AS4 layer
+    _, sbdh_xml, doc_type = make_sbdh()
+    for scope in sbdh_xml.findall('.//{*}Scope'):
+        if scope.findtext('{*}Type') == 'COUNTRY_C1':
+            scope.getparent().remove(scope)
+    body, headers = build_message(sender, receiver, sbdh=(etree.tostring(sbdh_xml), sbdh_xml, doc_type))
+    response, received = receive(receiver, body, headers)
+    assert response.error is None
+    assert received[0].country_c1 is None
 
 
 def test_rejects_sbdh_document_type_not_matching_action(sender, receiver):

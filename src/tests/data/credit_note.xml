@@ -16,7 +16,7 @@
    </ns3:BillingReference>
    <ns3:AccountingSupplierParty>
       <ns3:Party>
-         <EndpointID schemeID="0096">PDK000592</EndpointID>
+         <EndpointID schemeID="0096">1234567890</EndpointID>
          <ns3:PartyIdentification>
             <ID>PDK000592</ID>
          </ns3:PartyIdentification>

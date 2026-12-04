@@ -1,6 +1,5 @@
 import argparse
 import sys
-from pathlib import Path
 
 from lxml import etree
 
@@ -27,7 +26,6 @@ def main():
 
     parser_send = subparsers.add_parser('send', help='Send a Peppol document')
     parser_send.add_argument('--document', help="The path of the document to send", required=True)
-    parser_send.add_argument('--xmlsec-path', default='xmlsec1', help="The path to latest xmlsec binary")
     parser_send.add_argument('--schematron-path', default=['PEPPOL-EN16931-UBL.xsl'],
                              nargs='+', help="Schematron XSL files to validate with, defaults to bundled PEPPOL-EN16931-UBL.xsl")
     parser_send.add_argument('--keyfile', default='key.pem', help="The path to the private key, defaults to key.pem")
@@ -36,6 +34,9 @@ def main():
     parser_send.add_argument('--unwrap-sbh', action=argparse.BooleanOptionalAction,
                              help="Unwrap standard business header already present in document. Useful for testbed.")
     parser_send.add_argument('--test', action=argparse.BooleanOptionalAction, help="Use test SMP server, defaults to production")
+    parser_send.add_argument('--mls-type', choices=['ALWAYS_SEND', 'FAILURE_ONLY'],
+                             help="Request MLS responses: ALWAYS_SEND (positive and negative) or FAILURE_ONLY (rejections only)")
+    parser_send.add_argument('--mls-to', help="SPIS participant id to send MLS responses to: 0242:<Main ID> or 0242:<Main ID>-MLS[.<suffix>]")
 
     parser_validate = subparsers.add_parser('validate', help='Validate a Peppol document')
     parser_validate.add_argument('--document', help="The path of the document to validate", required=True)
@@ -51,20 +52,21 @@ def main():
         with open(parsed_args.document, 'rb') as f:
             document_content = f.read()
 
+        # Unwrap before validating: the schematron expects the business document as the root element
+        if parsed_args.unwrap_sbh:
+            document_content = etree.tostring(etree.fromstring(document_content).find('./{*}Invoice'))
+
         errors = validate_peppol_document(document_content, parsed_args.schematron_path)
         if errors:
             for d in errors:
                 print(d)
             sys.exit(1)
 
-        if parsed_args.unwrap_sbh:
-            document_content = etree.tostring(etree.fromstring(document_content).find('./{*}Invoice'))
-
         try:
-            stats = send_peppol_document(document_content,
-                                         parsed_args.xmlsec_path, parsed_args.keyfile,
+            stats = send_peppol_document(document_content, parsed_args.keyfile,
                                          keyfile_password=parsed_args.password, certfile=parsed_args.certfile,
-                                         test_environment=parsed_args.test, document_type_version='2.1')
+                                         test_environment=parsed_args.test, document_type_version='2.1',
+                                         mls_type=parsed_args.mls_type, mls_to=parsed_args.mls_to)
             print(stats)
         except SendPeppolError as ex:
             print(f"Failed with: {ex.code} {ex}")

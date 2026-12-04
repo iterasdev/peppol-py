@@ -3,12 +3,13 @@ import re
 from lxml import etree
 
 import base64
+import dns.exception
 import dns.resolver
 import urllib.parse
 import requests
 import hashlib
 
-from .exception import make_sendpeppol_error
+from .exception import SendPeppolError, make_sendpeppol_error
 
 
 def get_smp_url_from_dns(participant_id, test_environment):
@@ -26,7 +27,7 @@ def get_smp_url_from_dns(participant_id, test_environment):
         answers = resolver.resolve(smp_domain, 'NAPTR')
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer) as e:
         raise make_sendpeppol_error(str(e), 'dns-error', temporary=False)
-    except dns.resolver.DNSException as e:
+    except dns.exception.DNSException as e:
         raise make_sendpeppol_error(str(e), 'dns-error', temporary=True)
 
     result = None
@@ -60,7 +61,8 @@ def get_service_urls_for_participant_from_smp(participant_id, test_environment, 
     except requests.exceptions.RequestException as e:
         temporary = True
         code = 'server-error'
-        if ((isinstance(e, requests.exceptions.HTTPError) and e.response and e.response.status_code < 500)
+        # Not "and e.response": a Response is falsy when its status is 4xx or 5xx
+        if ((isinstance(e, requests.exceptions.HTTPError) and e.response is not None and e.response.status_code < 500)
             or ('[Errno -2] Name or service not known' in str(e))):
             temporary = False
             code = 'not-found-in-smp'
@@ -97,7 +99,7 @@ def get_service_info_for_participant_from_smp(participant_id, document_type, tes
     except requests.exceptions.RequestException as e:
         temporary = True
         code = 'server-error'
-        if isinstance(e, requests.exceptions.HTTPError) and e.response and e.response.status_code < 500:
+        if isinstance(e, requests.exceptions.HTTPError) and e.response is not None and e.response.status_code < 500:
             temporary = False
             code = 'not-found-in-smp'
 
@@ -154,19 +156,20 @@ def validate_peppol_receiver(peppol_recipient, test_environment=True, timeout=20
 
     ``user_agent`` (str): HTTP User-Agent header value.
 
-    ``ignore_registry_communication_errors`` (bool): if ``True``, server errors during SMP lookup
-    will be silently ignored and ``None`` returned instead of raising.
+    ``ignore_registry_communication_errors`` (bool): if ``True``, temporary errors while looking up the
+    recipient (DNS, SML or SMP not reachable, SMP server errors) are ignored and ``None`` is returned
+    instead of raising. A recipient that is not registered still raises.
 
     Raises :class:`SendPeppolError` if the recipient is not found or is missing required document types.
     Returns ``None`` on success.
     """
     try:
         service_urls = get_service_urls_for_participant_from_smp(peppol_recipient, test_environment, timeout, user_agent)
-    except requests.exceptions.RequestException as e:
-        if ignore_registry_communication_errors:
+    except SendPeppolError as e:
+        # The lookup turns communication errors (DNS, SML, SMP) into temporary errors
+        if e.temporary and ignore_registry_communication_errors:
             return None
-        else:
-            raise make_sendpeppol_error(str(e), 'server-error', temporary=True)
+        raise
 
     if not service_urls:
         raise make_sendpeppol_error("Receiver not found", 'not-found-in-smp')

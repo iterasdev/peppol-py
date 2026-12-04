@@ -10,8 +10,17 @@ from .wsse import sign_as4_envelope_and_body
 from .wsse import insert_encryption_info_in_as4_envelope
 from .as4 import generate_as4_envelope
 
-def get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id):
-    message, gzip, attachment_id = make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, xmlsec_path, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id)
+# phase4 answers a UserMessage whose MessageId it has already received with this error instead of a
+# receipt. It is phase4's own code, not an ebMS 3.0 one (eDelivery AS4 requires duplicate detection
+# but does not say how to answer a duplicate). phase4 does this by default
+# (phase4.incoming.duplicate.returnerror=true) for MessageIds seen within the last 10 minutes
+# (phase4.incoming.duplicatedisposal.minutes). It means the receiver already has the message, so it is
+# treated as delivered. Note send_peppol_document creates a new MessageId on every call, so this only
+# happens when the same prepared body is posted again.
+PHASE4_DUPLICATE_ERROR_CODE = 'EBMS:4001'
+
+def get_headers_and_body_for_posting_as4_document(document_content, document_xml, utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=None):
+    message, gzip, attachment_id = make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, keyfile, keyfile_password, sender_cert, receiver_cert, service_provider_id, message_id=message_id)
 
     related = MIMEMultipart('related', type='application/soap+xml')
 
@@ -30,6 +39,8 @@ def get_headers_and_body_for_posting_as4_document(document_content, document_xml
     return body, headers
 
 def post_edelivery_as4_document(endpoint_url, body, headers, timeout, user_agent):
+    """POST the AS4 message. Returns True if the receiver reported it as a duplicate of a message
+    it already received, False for a normal receipt. Raises SendPeppolError otherwise."""
     try:
         r = requests.post(endpoint_url, data=body, headers={"User-Agent": user_agent, **headers}, timeout=timeout)
     except requests.exceptions.RequestException as e:
@@ -52,31 +63,36 @@ def post_edelivery_as4_document(endpoint_url, body, headers, timeout, user_agent
             )
         raise make_sendpeppol_error(str(e), 'server-error', temporary=True, url=endpoint_url)
 
-    if not r.status_code == 200 or response_xml.find('.//{*}Header//{*}Receipt') is None:
-        error_node = response_xml.find('.//{*}Error')
-        error_msg = None
-        if error_node is not None:
-            error_msg = error_node.findtext('{*}ErrorDetail')
+    if r.status_code == 200 and response_xml.find('.//{*}Header//{*}Receipt') is not None:
+        return False
 
-        exc_text = "Endpoint error"
-        if error_msg:
-            exc_text += ': ' + error_msg
+    error_node = response_xml.find('.//{*}Error')
+    if error_node is not None and error_node.get('errorCode') == PHASE4_DUPLICATE_ERROR_CODE:
+        return True
 
-        e = make_sendpeppol_error(
-            exc_text, 'server-error', temporary=True, url=endpoint_url,
-            endpoint={
-                'status_code': r.status_code,
-                'error_xml': etree.tostring(error_node if error_node is not None else response_xml, pretty_print=True).decode(),
-                'error_msg': error_msg,
-            })
+    error_msg = None
+    if error_node is not None:
+        error_msg = error_node.findtext('{*}ErrorDetail')
 
-        raise e
+    exc_text = "Endpoint error"
+    if error_msg:
+        exc_text += ': ' + error_msg
 
-def make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, xmlsec_path, keyfile, password, sender_cert, receiver_cert, service_provider_id):
+    e = make_sendpeppol_error(
+        exc_text, 'server-error', temporary=True, url=endpoint_url,
+        endpoint={
+            'status_code': r.status_code,
+            'error_xml': etree.tostring(error_node if error_node is not None else response_xml, pretty_print=True).decode(),
+            'error_msg': error_msg,
+        })
 
-    cipher_value, encrypted_gzipped_content, document_hash = encrypt_as4_document(document_content, receiver_cert, xmlsec_path)
+    raise e
 
-    attachment_id, envelope, messaging, body = generate_as4_envelope(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, service_provider_id)
+def make_as4_message_to_post(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, document_content, keyfile, password, sender_cert, receiver_cert, service_provider_id, message_id=None):
+
+    cipher_value, encrypted_gzipped_content, document_hash = encrypt_as4_document(document_content, receiver_cert)
+
+    attachment_id, envelope, messaging, body = generate_as4_envelope(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, service_provider_id, message_id=message_id)
 
     sign_as4_envelope_and_body(envelope, attachment_id, document_hash, body, messaging, sender_cert, keyfile, password)
 

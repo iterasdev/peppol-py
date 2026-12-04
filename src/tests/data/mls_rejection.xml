@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ApplicationResponse xmlns="urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2"
+                     xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
+                     xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+  <cbc:CustomizationID>urn:peppol:edec:mls:1.0</cbc:CustomizationID>
+  <cbc:ProfileID>urn:peppol:edec:mls</cbc:ProfileID>
+  <cbc:ID>0e7a6c1b-3a52-4c55-9b1a-7d2e4f6a8b9c</cbc:ID>
+  <cbc:IssueDate>2025-02-05</cbc:IssueDate>
+  <cbc:IssueTime>23:07:22+01:00</cbc:IssueTime>
+  <cac:SenderParty>
+    <cbc:EndpointID schemeID="0242">000063</cbc:EndpointID>
+  </cac:SenderParty>
+  <cac:ReceiverParty>
+    <cbc:EndpointID schemeID="0242">000592-MLS.customer1</cbc:EndpointID>
+  </cac:ReceiverParty>
+  <cac:DocumentResponse>
+    <cac:Response>
+      <cbc:ResponseCode>RE</cbc:ResponseCode>
+      <cbc:Description>Rejected due to validation errors</cbc:Description>
+    </cac:Response>
+    <cac:DocumentReference>
+      <cbc:ID>90f14eff-3705-4869-ad3c-caae270a234e</cbc:ID>
+    </cac:DocumentReference>
+    <cac:LineResponse>
+      <cac:LineReference>
+        <cbc:LineID>/Invoice/cbc:IssueDate</cbc:LineID>
+      </cac:LineReference>
+      <cac:Response>
+        <cbc:Description>[BR-03] An Invoice shall have an Invoice issue date</cbc:Description>
+        <cac:Status>
+          <cbc:StatusReasonCode>BV</cbc:StatusReasonCode>
+        </cac:Status>
+      </cac:Response>
+      <cac:Response>
+        <cbc:Description>[PEPPOL-EN16931-R003] A buyer reference or purchase order reference MUST be provided</cbc:Description>
+        <cac:Status>
+          <cbc:StatusReasonCode>BW</cbc:StatusReasonCode>
+        </cac:Status>
+      </cac:Response>
+    </cac:LineResponse>
+    <cac:LineResponse>
+      <cac:LineReference>
+        <cbc:LineID>NA</cbc:LineID>
+      </cac:LineReference>
+      <cac:Response>
+        <cbc:Description>Delivery to the end user failed permanently</cbc:Description>
+        <cac:Status>
+          <cbc:StatusReasonCode>FD</cbc:StatusReasonCode>
+        </cac:Status>
+      </cac:Response>
+    </cac:LineResponse>
+  </cac:DocumentResponse>
+</ApplicationResponse>

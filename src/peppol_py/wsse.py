@@ -4,10 +4,14 @@ Functions for WS-Security (WSSE) signing + encrypting
 
 import base64
 import io
-from pathlib import Path
 
+import os
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from lxml import etree
-import xmlsec
 import xml.etree.ElementTree
 import hashlib
 import gzip
@@ -43,12 +47,10 @@ NAMESPACES = {
     'ds': DS_NS
 }
 
-# We need to manually "craft" a signature because xmlsec doesn't
-# properly handle external content. It does support cid and tries to
-# resolve it to a file in the current working directory, but this only
-# works if the file referenced is an xml file. This standard makes no
-# sense, why would you use a "canonical" (c14n) encoding before
-# gzipping, if gzip itself is implementation specific?
+# The signature is built by hand: the digests of Body and Messaging are
+# over their exclusive c14n form, the digest of the attachment is over the
+# gzipped bytes (Attachment-Content-Signature-Transform), and SignedInfo
+# is signed with RSA-SHA256.
 def sign_as4_envelope_and_body(envelope, attachment_id, doc_hash, body, messaging, cert, keyfile, password):
     E, ns = get_element_maker(NAMESPACES)
     header = envelope.find(ns("env", 'Header'))
@@ -76,20 +78,20 @@ def sign_as4_envelope_and_body(envelope, attachment_id, doc_hash, body, messagin
     body_hash = generate_xml_hash(body)
     body_id = body.get(ns("wsu", "Id"))
 
+    references = [
+        generate_digest_reference(E, ns, body_id, XML_CANONICAL_C14N, body_hash),
+        generate_digest_reference(E, ns, messaging_id, XML_CANONICAL_C14N, messaging_hash),
+    ]
+    # Signal messages (receipts, errors) have no attachment
+    if attachment_id is not None:
+        references.append(generate_digest_reference(E, ns, attachment_id, WSS_ATTACHMENT_SIGNATURE_TRANSFORM, doc_hash))
+
     signature_info = E(ns('ds', 'SignedInfo'),
                        E(ns('ds', 'CanonicalizationMethod'),
                          E(ns('ec', 'InclusiveNamespaces'), PrefixList='env'),
                          Algorithm=XML_CANONICAL_C14N),
                        E(ns('ds', 'SignatureMethod'), Algorithm=XML_RSA_SHA256),
-                       generate_digest_reference(E, ns, body_id, XML_CANONICAL_C14N, body_hash),
-                       generate_digest_reference(E, ns, messaging_id, XML_CANONICAL_C14N, messaging_hash),
-                       generate_digest_reference(E, ns, attachment_id, WSS_ATTACHMENT_SIGNATURE_TRANSFORM, doc_hash))
-
-    key = xmlsec.Key.from_file(keyfile, xmlsec.KeyFormat.PEM, password)
-    key.load_cert_from_memory(cert, xmlsec.KeyFormat.PEM)
-
-    ctx = xmlsec.SignatureContext()
-    ctx.key = key
+                       *references)
 
     signature_info_str = canonical_as4_xml(signature_info).decode('utf-8')
     # why is env namespace missing?
@@ -97,7 +99,8 @@ def sign_as4_envelope_and_body(envelope, attachment_id, doc_hash, body, messagin
         '<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">',
         f'<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#" xmlns:env="{ENV_NS}">')
 
-    sign = ctx.sign_binary(signature_info_str, xmlsec.constants.TransformRsaSha256)
+    # http://www.w3.org/2001/04/xmldsig-more#rsa-sha256 is RSASSA-PKCS1-v1_5 with SHA-256 (RFC 6931 2.3.2)
+    sign = load_private_key(keyfile, password).sign(signature_info_str.encode('utf-8'), padding.PKCS1v15(), hashes.SHA256())
     signature_value = base64.b64encode(sign).decode('utf-8')
 
     key_info = generate_key_info_with_security_token(E, ns, security_token)
@@ -149,50 +152,40 @@ def insert_encryption_info_in_as4_envelope(envelope, receiver_cert, cipher_value
     security_node.insert(1, encrypted_key)
     security_node.insert(2, encrypted_data)
 
-def encrypt_as4_document(document_content, receiver_cert, xmlsec_path):
-    E, ns = get_element_maker(NAMESPACES)
+def encrypt_as4_document(document_content, receiver_cert):
+    """Gzip and encrypt the document for the receiver, as eDelivery AS4 requires: AES-128-GCM
+    (http://www.w3.org/2009/xmlenc11#aes128-gcm) with the session key encrypted using RSA-OAEP with SHA-256 and
+    MGF1 with SHA-256 (http://www.w3.org/2009/xmlenc11#rsa-oaep).
 
+    Returns the base64 encrypted session key, the encrypted attachment and the base64 SHA-256 of the gzipped
+    document (signed as the attachment, which is signed before it is encrypted)."""
     gzipped_content = gzip.compress(document_content, compresslevel=6)
     gzipped_document_hash = base64.b64encode(hashlib.sha256(gzipped_content).digest()).decode('ascii')
 
-    import subprocess
-    import tempfile
+    try:
+        public_key = x509.load_pem_x509_certificate(receiver_cert).public_key()
+    except ValueError as e:
+        raise make_sendpeppol_error(f'Invalid receiver certificate: {e}', 'encryption')
 
-    with tempfile.NamedTemporaryFile(prefix='temp-sendpeppol-certfile-', suffix='.pem') as receiver_certfile:
-        receiver_certfile.write(receiver_cert)
-        receiver_certfile.flush()
+    session_key = AESGCM.generate_key(bit_length=128)
+    # XML Encryption 1.1 section 5.2.4: the 96 bit IV is prepended and the 128 bit tag appended to the ciphertext
+    iv = os.urandom(12)
+    encrypted_gzip = iv + AESGCM(session_key).encrypt(iv, gzipped_content, None)
 
-        # FIXME: it would be better to use the Python wrapper so we could
-        # avoid all this file mangling, but it doesn't support xmlsec 1.3
-        # yet
-        xmlsec_args = [
-            xmlsec_path, '--encrypt',
-            '--pubkey-cert-pem', receiver_certfile.file.name,
-            '--session-key', 'aes-128',
-            '--binary-data', '/dev/stdin',
-            #'--verbose'
-            '--lax-key-search',
-            Path(__file__).parent / 'data' / 'xmlsec' / 'sendpeppol_encrypt_template.xml',
-        ]
-
-        xmlsec_popen = subprocess.Popen(
-            xmlsec_args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        xmlsec_output, xmlsec_errors = xmlsec_popen.communicate(input=gzipped_content, timeout=20)
-        if xmlsec_popen.returncode != 0:
-            raise make_sendpeppol_error('xmlsec: ' + xmlsec_errors.decode(), 'encryption')
-
-    xmlsec_xml = etree.fromstring(xmlsec_output)
-
-    cipher_values = [a.text for a in xmlsec_xml.iter() if a.tag == ns("xenc", 'CipherValue')]
-    cipher_value = cipher_values[0].replace('\n', '')
-    encrypted_gzip_b64 = cipher_values[1].replace('\n', '')
-    encrypted_gzip = base64.b64decode(encrypted_gzip_b64.encode('ascii'))
+    encrypted_key = public_key.encrypt(session_key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+    cipher_value = base64.b64encode(encrypted_key).decode('ascii')
 
     return cipher_value, encrypted_gzip, gzipped_document_hash
+
+def load_private_key(keyfile, password):
+    """Load a PEM private key. An empty password means the key is not encrypted."""
+    with open(keyfile, 'rb') as f:
+        key_data = f.read()
+    try:
+        return serialization.load_pem_private_key(key_data, password.encode() if password else None)
+    except TypeError:
+        # A password was given for a key that is not encrypted. Accepted, as it was when signing used xmlsec
+        return serialization.load_pem_private_key(key_data, None)
 
 ### HELPERS ###
 
@@ -216,9 +209,7 @@ def generate_key_info_with_security_token(E, ns, security_token):
                { ns('wsse', 'TokenType'): security_token.get('ValueType') }))
 
 def generate_binary_security_token_xml(E, ns, cert, identifier):
-    import asn1crypto.pem
-
-    type_name, headers, der_bytes = asn1crypto.pem.unarmor(cert)
+    der_bytes = x509.load_pem_x509_certificate(cert).public_bytes(serialization.Encoding.DER)
     b64_cert = base64.b64encode(der_bytes).decode('utf-8')
 
     return E(ns('wsse', 'BinarySecurityToken'), b64_cert,

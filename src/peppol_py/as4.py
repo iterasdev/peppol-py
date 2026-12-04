@@ -15,13 +15,15 @@ NAMESPACES = {
     'stbh': STBH_NS
 }
 
-def generate_as4_envelope(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, service_provider_id):
+def generate_as4_message_id():
+    return '{}@{}'.format(uuid.uuid4(), socket.getfqdn())
+
+def generate_as4_envelope(utc_timestamp, document_type, process_type, sender_id, receiver_id, to_party_id, service_provider_id, message_id=None):
     E, ns = get_element_maker(NAMESPACES)
 
-    hostname = socket.getfqdn()
-
-    attachment_id = 'cid:{}@{}'.format(uuid.uuid4(), hostname)
-    message_id = '{}@{}'.format(uuid.uuid4(), hostname)
+    attachment_id = 'cid:{}@{}'.format(uuid.uuid4(), socket.getfqdn())
+    if message_id is None:
+        message_id = generate_as4_message_id()
 
     user_message = E(ns('ns2', 'UserMessage'),
                     E(ns('ns2', 'MessageInfo'),

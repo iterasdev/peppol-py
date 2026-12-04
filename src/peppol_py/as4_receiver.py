@@ -24,7 +24,6 @@ import datetime
 import email.message
 import email.parser
 import hashlib
-import logging
 import quopri
 import urllib.parse
 import zlib
@@ -48,7 +47,6 @@ from .wsse import (
 )
 from .xmlhelpers import get_element_maker
 
-logger = logging.getLogger(__name__)
 
 EBBP_NS = 'http://docs.oasis-open.org/ebxml-bp/ebbp-signals-2.0'
 SBDH_NS = 'http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader'
@@ -167,6 +165,9 @@ class AS4Response:
     duplicate: bool = False
     test_message: bool = False
     """True for an ebMS test message, which got a receipt without being passed to ``on_message``."""
+    exception: Optional[Exception] = None
+    """An unexpected exception (from ``on_message`` or a bug) that was answered with ``error``. It is not
+    raised, so the caller should log it."""
 
 
 def handle_as4_request(
@@ -194,7 +195,8 @@ def handle_as4_request(
     ``on_message`` (callable): called with a ``ReceivedAS4Message`` once the message is verified. It
     should store the message and return quickly, since the receipt is only sent when it returns. Raise
     ``AS4Error`` to reject the message, e.g. ``AS4Error.not_serviced()``. Any other exception is
-    logged and returned to the sender as ``EBMS:0202`` DeliveryFailure without a receipt.
+    returned to the sender as ``EBMS:0202`` DeliveryFailure without a receipt, and is available as
+    ``exception`` on the response for the caller to log.
     ``on_message`` is not called for ebMS test messages (Service and Action of ebMS Core 5.2.2.9). They are
     verified like any other message and answered with a receipt, and the response has ``test_message`` set.
 
@@ -232,13 +234,11 @@ def handle_as4_request(
         )
 
         if received is None:
-            logger.info('AS4 test message %s, sending receipt', user_message_id)
             response = make_receipt_response(references, user_message_id, our_cert, keyfile, keyfile_password)
             response.test_message = True
             return response
 
         if is_duplicate is not None and is_duplicate(received.message_id):
-            logger.info('Duplicate AS4 message %s, sending receipt again', received.message_id)
             return make_receipt_response(references, received.message_id, our_cert, keyfile, keyfile_password,
                                          message=received, duplicate=True)
 
@@ -246,16 +246,16 @@ def handle_as4_request(
 
         return make_receipt_response(references, received.message_id, our_cert, keyfile, keyfile_password, message=received)
     except AS4Error as e:
-        logger.info('Rejecting AS4 message %s: %s %s', user_message_id, e.error_code, e.description)
         return make_error_response(e, user_message_id, our_cert, keyfile, keyfile_password, message=received)
-    except Exception:
-        logger.exception('Unexpected error handling AS4 message %s', user_message_id)
+    except Exception as e:
         if received is not None:
             # The message was received and verified but could not be handed to the application
             error = AS4Error('EBMS:0202', 'The message could not be delivered')
         else:
             error = AS4Error('EBMS:0004', 'Internal error processing the message')
-        return make_error_response(error, user_message_id, our_cert, keyfile, keyfile_password, message=received)
+        response = make_error_response(error, user_message_id, our_cert, keyfile, keyfile_password, message=received)
+        response.exception = e
+        return response
 
 
 ### PARSING ###

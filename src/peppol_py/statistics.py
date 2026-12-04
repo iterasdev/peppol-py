@@ -322,6 +322,12 @@ def send_peppol_statistics(
     ``mls_type``, ``mls_to``: see ``send_peppol_document``. The Peppol Reporting AP answers reports with MLS messages.
 
     Returns the ``send_peppol_document`` result for each report, including the ids needed to match an MLS.
+
+    Raises :class:`SendPeppolError` with code ``validation`` if a report fails Schematron validation. Nothing
+    is sent then. The errors are in its ``validation_errors`` and the report in its ``document``.
+
+    If sending a report fails, the other is still sent, and then the (first) ``SendPeppolError`` is raised.
+    Its ``results`` holds the ``send_peppol_document`` results of the reports that were sent.
     """
     sender_common_name = generate_common_name(certfile)
     end_user_xml = render_peppol_end_user_statistics_xml(aggr_stats, sender_common_name)
@@ -330,15 +336,18 @@ def send_peppol_statistics(
     sender_id_element = generate_organization_id(ElementMaker(), lambda shorthand, tag: tag, "EndpointID", our_endpoint['id'], our_endpoint['type'])
     sender_id = sender_id_element.get('schemeID') + ':' + sender_id_element.text
 
-    results = []
-    failure = None
-    for xml, schematron_xsls in [(end_user_xml, PEPPOL_END_USER_STATISTICS_SCHEMATRON_XSLS), (transaction_xml, PEPPOL_TRANSACTION_STATISTICS_SCHEMATRON_XSLS)]:
+    reports = [(end_user_xml, PEPPOL_END_USER_STATISTICS_SCHEMATRON_XSLS), (transaction_xml, PEPPOL_TRANSACTION_STATISTICS_SCHEMATRON_XSLS)]
+
+    # Validate both reports before sending either, so a validation error never leaves one sent
+    for xml, schematron_xsls in reports:
         errors = validate_peppol_document(xml, schematron_xsls)
         if errors:
-            for d in errors:
-                print(d)
-            raise make_sendpeppol_error('Schematron validation failed.', 'validation', False)
+            raise make_sendpeppol_error(f'Schematron validation failed with {len(errors)} errors.', 'validation', False,
+                                        validation_errors=errors, document=xml)
 
+    results = []
+    failure = None
+    for xml, _ in reports:
         try:
             results.append(
                 send_peppol_document(
@@ -347,8 +356,9 @@ def send_peppol_statistics(
                 )
             )
         except SendPeppolError as ex:
-            print(f"Failed with: {ex.code} {ex}")
-            failure = ex
+            if failure is None:
+                failure = ex
     if failure:
+        failure.results = results
         raise failure
     return results

@@ -1,5 +1,3 @@
-import logging
-
 import requests
 from email.mime.multipart import MIMEMultipart
 from email.mime.application import MIMEApplication
@@ -11,8 +9,6 @@ from .wsse import encrypt_as4_document
 from .wsse import sign_as4_envelope_and_body
 from .wsse import insert_encryption_info_in_as4_envelope
 from .as4 import generate_as4_envelope
-
-logger = logging.getLogger(__name__)
 
 # phase4 answers a UserMessage whose MessageId it has already received with this error instead of a
 # receipt. It is phase4's own code, not an ebMS 3.0 one (eDelivery AS4 requires duplicate detection
@@ -72,7 +68,6 @@ def post_edelivery_as4_document(endpoint_url, body, headers, timeout, user_agent
 
     error_node = response_xml.find('.//{*}Error')
     if error_node is not None and error_node.get('errorCode') == PHASE4_DUPLICATE_ERROR_CODE:
-        logger.warning('%s reports the AS4 message as a duplicate, treating it as delivered', endpoint_url)
         return True
 
     error_msg = None

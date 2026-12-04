@@ -203,6 +203,46 @@ def test_send_statistics_passes_mls_options_and_returns_send_results(aggr_stats)
         assert call.kwargs['mls_to'] == '0242:000592-MLS.reporting'
 
 
+def test_send_statistics_sends_both_reports_and_raises_failure_with_results(aggr_stats):
+    from unittest.mock import patch
+    from peppol_py import SendPeppolError
+    from peppol_py.exception import make_sendpeppol_error
+    from peppol_py.statistics import send_peppol_statistics
+
+    failure = make_sendpeppol_error('Endpoint error', 'server-error', temporary=True)
+    sent = {'sbdh_instance_identifier': 'tsr-id'}
+    with patch('peppol_py.statistics.generate_common_name', return_value=SENDER_COMMON_NAME), \
+         patch('peppol_py.statistics.send_peppol_document', side_effect=[failure, sent]) as send:
+        with pytest.raises(SendPeppolError) as exc_info:
+            send_peppol_statistics(aggr_stats, {'id': 'PDK000592', 'type': 'DK:P', 'country': 'DK'},
+                                   'key.pem', '', 'cert.pem', test_environment=True)
+
+    assert exc_info.value is failure
+    assert send.call_count == 2
+    # The report that was sent is not lost: its ids are needed to match the MLS
+    assert exc_info.value.results == [sent]
+
+
+def test_send_statistics_sends_nothing_if_a_report_is_invalid(aggr_stats):
+    from unittest.mock import patch
+    from peppol_py import SendPeppolError
+    from peppol_py.statistics import send_peppol_statistics
+
+    # Only the second report (the transaction statistics) is invalid
+    errors = [{'text': 'Bad report', 'code': 'BR-TSR-01', 'severity': 'fatal'}]
+    with patch('peppol_py.statistics.generate_common_name', return_value=SENDER_COMMON_NAME), \
+         patch('peppol_py.statistics.validate_peppol_document', side_effect=[[], errors]), \
+         patch('peppol_py.statistics.send_peppol_document') as send:
+        with pytest.raises(SendPeppolError) as exc_info:
+            send_peppol_statistics(aggr_stats, {'id': 'PDK000592', 'type': 'DK:P', 'country': 'DK'},
+                                   'key.pem', '', 'cert.pem', test_environment=True)
+
+    assert exc_info.value.code == 'validation'
+    assert exc_info.value.validation_errors == errors
+    assert b'TransactionStatisticsReport' in exc_info.value.document
+    send.assert_not_called()
+
+
 # --- incoming messages -------------------------------------------------------
 
 MLS_TYPE = (

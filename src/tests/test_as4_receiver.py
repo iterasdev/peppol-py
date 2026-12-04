@@ -298,6 +298,8 @@ def test_unexpected_application_error_is_delivery_failure(sender, receiver):
     assert parse_response(response).find(f'.//{EB}Receipt') is None
     assert b'hunter2' not in response.body
     assert response.status_code == 200
+    # Not logged by peppol_py: handed to the caller instead
+    assert isinstance(response.exception, RuntimeError)
 
 
 def test_ebms_errors_use_http_200(sender, receiver):

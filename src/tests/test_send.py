@@ -204,6 +204,51 @@ def test_send_dryrun_returns_body_headers_stats(tmp_path):
     assert 'timestamp' in stats
 
 
+SUPPLIER_PARTY_ID = './{*}AccountingSupplierParty/{*}Party/{*}PartyIdentification/{*}ID'
+
+
+@pytest.mark.parametrize('scheme, party_id, expected', [
+    (None, 'PDK000592', 'PDK000592'),
+    ('0184', 'DK12345678', '0184:DK12345678'),
+    (None, None, None),
+])
+def test_send_stats_sender_end_user(tmp_path, scheme, party_id, expected):
+    root = etree.fromstring(SAMPLE_INVOICE.read_bytes())
+    element = root.find(SUPPLIER_PARTY_ID)
+    if party_id is None:
+        element.getparent().remove(element)
+    else:
+        element.text = party_id
+        if scheme:
+            element.set('schemeID', scheme)
+
+    cert_file = tmp_path / 'cert.pem'
+    cert_file.write_bytes(b'FAKE')
+    with patch('peppol_py.sender.get_service_info_for_participant_from_smp',
+               return_value=('peppol-transport-as4-v2_0', 'https://test.example.com/as4', FAKE_RECEIVER_CERT)), \
+         patch('peppol_py.sender.check_receiver_certificate', return_value='PNO000063'), \
+         patch('peppol_py.sender.get_common_name_from_certificate', return_value='PDK000592'), \
+         patch('peppol_py.sender.get_headers_and_body_for_posting_as4_document', return_value=(b'body', {})):
+        _, _, stats = send_peppol_document(etree.tostring(root), 'key.pem', '', str(cert_file), dryrun=True)
+
+    assert stats['sender_end_user'] == expected
+
+
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_send_stats_report_duplicate(tmp_path, duplicate):
+    cert_file = tmp_path / 'cert.pem'
+    cert_file.write_bytes(b'FAKE')
+    with patch('peppol_py.sender.get_service_info_for_participant_from_smp',
+               return_value=('peppol-transport-as4-v2_0', 'https://test.example.com/as4', FAKE_RECEIVER_CERT)), \
+         patch('peppol_py.sender.check_receiver_certificate', return_value='PNO000063'), \
+         patch('peppol_py.sender.get_common_name_from_certificate', return_value='PDK000592'), \
+         patch('peppol_py.sender.get_headers_and_body_for_posting_as4_document', return_value=(b'body', {})), \
+         patch('peppol_py.sender.post_edelivery_as4_document', return_value=duplicate):
+        stats = send_peppol_document(SAMPLE_INVOICE.read_bytes(), 'key.pem', '', str(cert_file))
+
+    assert stats['duplicate'] is duplicate
+
+
 def test_send_temporary_server_error_propagates(tmp_path):
     cert_file = tmp_path / 'cert.pem'
     cert_file.write_bytes(b'FAKE')

@@ -282,6 +282,9 @@ def send_peppol_document(
     - ``as4_message_id``: the AS4 MessageId.
     - ``timestamp``: the AS4 MessageInfo/Timestamp, i.e. M1 for the MLS service level.
 
+    ``duplicate`` is True if the receiver answered that it already has this AS4 message (phase4 ``EBMS:4001``).
+    It is treated as delivered.
+
     Problems with this delivery raise :class:`SendPeppolError` with a ``code`` and ``temporary`` (worth retrying):
 
     - ``invalid-document``: the document is not well-formed, is already in an SBDH, or lacks the EndpointIDs,
@@ -331,8 +334,9 @@ def send_peppol_document(
 
     sender_end_user = None
     element = document_xml.find('./{*}AccountingSupplierParty/{*}Party/{*}PartyIdentification/{*}ID')
-    if element is not None:
-        sender_end_user = element.attrib.get('schemeID', '') + ':' + element.text
+    if element is not None and element.text:
+        scheme = element.get('schemeID')
+        sender_end_user = f'{scheme}:{element.text}' if scheme else element.text
 
     document_type = get_document_type_from_ubl(document_xml, document_type_version=document_type_version)
 
@@ -377,6 +381,6 @@ def send_peppol_document(
     if dryrun:
         return body, headers, stats
 
-    post_edelivery_as4_document(endpoint_url, body, headers, timeout=timeout, user_agent=user_agent)
+    stats['duplicate'] = post_edelivery_as4_document(endpoint_url, body, headers, timeout=timeout, user_agent=user_agent)
 
     return stats

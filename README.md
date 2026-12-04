@@ -164,6 +164,9 @@ def as4():
         is_duplicate=lambda message_id: already_received(message_id),
         test_environment=True,
     )
+    if response.exception:
+        # peppol_py does not log; an unexpected error in on_message is answered with an ebMS error
+        app.logger.error('Error handling AS4 message', exc_info=response.exception)
     return response.body, response.status_code, response.headers
 ```
 

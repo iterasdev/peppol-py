@@ -52,7 +52,6 @@ logger = logging.getLogger(__name__)
 
 EBBP_NS = 'http://docs.oasis-open.org/ebxml-bp/ebbp-signals-2.0'
 SBDH_NS = 'http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader'
-XML_INCLUSIVE_C14N = 'http://www.w3.org/TR/2001/REC-xml-c14n-20010315'
 
 PEPPOL_AP_PARTY_TYPE = 'urn:fdc:peppol.eu:2017:identifiers:ap'
 DOCUMENT_TYPE_SCHEME = 'busdox-docid-qns'
@@ -67,42 +66,15 @@ TEST_SERVICE = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/se
 TEST_ACTION = 'http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test'
 DEFAULT_MAX_PAYLOAD_SIZE = 200 * 1000 * 1000
 
-DIGEST_ALGORITHMS = {
-    'http://www.w3.org/2000/09/xmldsig#sha1': hashlib.sha1,
-    'http://www.w3.org/2001/04/xmlenc#sha256': hashlib.sha256,
-    'http://www.w3.org/2001/04/xmldsig-more#sha384': hashlib.sha384,
-    'http://www.w3.org/2001/04/xmlenc#sha512': hashlib.sha512,
-}
-
-SIGNATURE_ALGORITHMS = {
-    'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256': hashes.SHA256,
-    'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384': hashes.SHA384,
-    'http://www.w3.org/2001/04/xmldsig-more#rsa-sha512': hashes.SHA512,
-}
-
-OAEP_DIGESTS = {
-    'http://www.w3.org/2000/09/xmldsig#sha1': hashes.SHA1,
-    'http://www.w3.org/2001/04/xmlenc#sha256': hashes.SHA256,
-    'http://www.w3.org/2001/04/xmldsig-more#sha384': hashes.SHA384,
-    'http://www.w3.org/2001/04/xmlenc#sha512': hashes.SHA512,
-}
-
-OAEP_MGFS = {
-    'http://www.w3.org/2009/xmlenc11#mgf1sha1': hashes.SHA1,
-    'http://www.w3.org/2009/xmlenc11#mgf1sha224': hashes.SHA224,
-    'http://www.w3.org/2009/xmlenc11#mgf1sha256': hashes.SHA256,
-    'http://www.w3.org/2009/xmlenc11#mgf1sha384': hashes.SHA384,
-    'http://www.w3.org/2009/xmlenc11#mgf1sha512': hashes.SHA512,
-}
-
+# Only the algorithms of the eDelivery AS4 1.14 profile (section 3.2.6), which Peppol AS4 2.0 builds on.
+# Anything else, including SHA-1 and its defaults in XML Signature and XML Encryption, is rejected.
+# 1.14 lets receivers accept other key transport options for pre-1.13 senders, but they are out of profile.
+SHA256 = 'http://www.w3.org/2001/04/xmlenc#sha256'
+RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'
 KEY_TRANSPORT_RSA_OAEP = 'http://www.w3.org/2009/xmlenc11#rsa-oaep'
-KEY_TRANSPORT_RSA_OAEP_MGF1P = 'http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p'
-
-AES_GCM_ALGORITHMS = {
-    'http://www.w3.org/2009/xmlenc11#aes128-gcm',
-    'http://www.w3.org/2009/xmlenc11#aes192-gcm',
-    'http://www.w3.org/2009/xmlenc11#aes256-gcm',
-}
+MGF1_SHA256 = 'http://www.w3.org/2009/xmlenc11#mgf1sha256'
+AES128_GCM = 'http://www.w3.org/2009/xmlenc11#aes128-gcm'
+AES128_KEY_LENGTH = 16
 AES_GCM_IV_LENGTH = 12
 
 # ebMS 3.0 Core section 6.7
@@ -459,6 +431,9 @@ def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, k
         raise AS4Error('EBMS:0101', 'eb:Messaging is not covered by the signature')
     if not any(e is soap_body for e in signed_elements):
         raise AS4Error('EBMS:0101', 'SOAP Body is not covered by the signature')
+    # eDelivery AS4 1.14 section 3.2.3: payloads MUST NOT be in the SOAP Body, only in MIME attachments
+    if len(soap_body) or (soap_body.text or '').strip():
+        raise AS4Error('EBMS:0004', 'SOAP Body must be empty')
 
     service_element = user_message.find(f'{eb}CollaborationInfo/{eb}Service')
     service = (service_element.text or '').strip() if service_element is not None else ''
@@ -577,8 +552,6 @@ def canonicalize(element, method, inclusive_ns_prefixes=None):
     if method == XML_CANONICAL_C14N:
         return etree.tostring(element, method='c14n', exclusive=True, with_comments=False,
                               inclusive_ns_prefixes=inclusive_ns_prefixes or None)
-    if method == XML_INCLUSIVE_C14N:
-        return etree.tostring(element, method='c14n', exclusive=False, with_comments=False)
     raise AS4Error('EBMS:0101', f'Unsupported canonicalization {method!r}')
 
 
@@ -598,13 +571,12 @@ def canonicalize_for_reference(reference, element):
 
 
 def verify_reference_digest(reference, data):
-    algorithm = reference.find(f'{{{DS_NS}}}DigestMethod')
-    digest = DIGEST_ALGORITHMS.get(algorithm.get('Algorithm') if algorithm is not None else None)
-    if digest is None:
-        raise AS4Error('EBMS:0101', 'Unsupported digest algorithm')
+    algorithm = get_algorithm(reference.find(f'{{{DS_NS}}}DigestMethod'))
+    if algorithm != SHA256:
+        raise AS4Error('EBMS:0101', f'Unsupported digest algorithm {algorithm!r}')
 
     expected = base64.b64decode(''.join((reference.findtext(f'{{{DS_NS}}}DigestValue') or '').split()))
-    if digest(data).digest() != expected:
+    if hashlib.sha256(data).digest() != expected:
         raise AS4Error('EBMS:0101', f'Digest mismatch for {reference.get("URI")}')
 
 
@@ -614,15 +586,14 @@ def verify_signature_value(signature, signed_info, cert_der):
         raise AS4Error('EBMS:0101', 'Missing CanonicalizationMethod')
     signed_info_c14n = canonicalize(signed_info, method.get('Algorithm'), get_inclusive_prefixes(method))
 
-    signature_method = signed_info.find(f'{{{DS_NS}}}SignatureMethod')
-    hash_algorithm = SIGNATURE_ALGORITHMS.get(signature_method.get('Algorithm') if signature_method is not None else None)
-    if hash_algorithm is None:
-        raise AS4Error('EBMS:0101', 'Unsupported signature algorithm')
+    signature_method = get_algorithm(signed_info.find(f'{{{DS_NS}}}SignatureMethod'))
+    if signature_method != RSA_SHA256:
+        raise AS4Error('EBMS:0101', f'Unsupported signature algorithm {signature_method!r}')
 
     signature_value = base64.b64decode(''.join((signature.findtext(f'{{{DS_NS}}}SignatureValue') or '').split()))
     try:
         cert = x509.load_der_x509_certificate(cert_der)
-        cert.public_key().verify(signature_value, signed_info_c14n, padding.PKCS1v15(), hash_algorithm())
+        cert.public_key().verify(signature_value, signed_info_c14n, padding.PKCS1v15(), hashes.SHA256())
     except (InvalidSignature, ValueError, TypeError) as e:
         raise AS4Error('EBMS:0101', f'Invalid signature{": " + str(e) if str(e) else ""}')
 
@@ -649,12 +620,13 @@ def decrypt_attachment(security, href, ciphertext, keyfile, keyfile_password):
     if encrypted_key is None:
         raise AS4Error('EBMS:0102', 'No EncryptedKey found for the payload')
 
-    session_key = decrypt_session_key(encrypted_key, keyfile, keyfile_password)
-
-    method = encrypted_data.find(f'{xenc}EncryptionMethod')
-    algorithm = method.get('Algorithm') if method is not None else None
-    if algorithm not in AES_GCM_ALGORITHMS:
+    algorithm = get_algorithm(encrypted_data.find(f'{xenc}EncryptionMethod'))
+    if algorithm != AES128_GCM:
         raise AS4Error('EBMS:0102', f'Unsupported data encryption algorithm {algorithm!r}')
+
+    session_key = decrypt_session_key(encrypted_key, keyfile, keyfile_password)
+    if len(session_key) != AES128_KEY_LENGTH:
+        raise AS4Error('EBMS:0102', 'Session key is not an AES-128 key')
 
     try:
         return AESGCM(session_key).decrypt(ciphertext[:AES_GCM_IV_LENGTH], ciphertext[AES_GCM_IV_LENGTH:], None)
@@ -663,27 +635,28 @@ def decrypt_attachment(security, href, ciphertext, keyfile, keyfile_password):
 
 
 def decrypt_session_key(encrypted_key, keyfile, keyfile_password):
+    """RSA-OAEP with SHA-256 and MGF1 with SHA-256, both stated explicitly since XML Encryption defaults to SHA-1."""
     method = encrypted_key.find(f'{{{ENC_NS}}}EncryptionMethod')
-    algorithm = method.get('Algorithm') if method is not None else None
-    if algorithm not in (KEY_TRANSPORT_RSA_OAEP, KEY_TRANSPORT_RSA_OAEP_MGF1P):
+    algorithm = get_algorithm(method)
+    if algorithm != KEY_TRANSPORT_RSA_OAEP:
         raise AS4Error('EBMS:0102', f'Unsupported key transport algorithm {algorithm!r}')
 
-    digest_method = method.find(f'{{{DS_NS}}}DigestMethod')
-    digest = OAEP_DIGESTS.get(digest_method.get('Algorithm') if digest_method is not None else 'http://www.w3.org/2000/09/xmldsig#sha1')
-    mgf = hashes.SHA1
-    if algorithm == KEY_TRANSPORT_RSA_OAEP:
-        mgf_method = method.find(f'{{{ENC11_NS}}}MGF')
-        mgf = OAEP_MGFS.get(mgf_method.get('Algorithm') if mgf_method is not None else 'http://www.w3.org/2009/xmlenc11#mgf1sha1')
-    if digest is None or mgf is None:
-        raise AS4Error('EBMS:0102', 'Unsupported RSA-OAEP parameters')
+    digest = get_algorithm(method.find(f'{{{DS_NS}}}DigestMethod'))
+    mgf = get_algorithm(method.find(f'{{{ENC11_NS}}}MGF'))
+    if digest != SHA256 or mgf != MGF1_SHA256:
+        raise AS4Error('EBMS:0102', f'Unsupported RSA-OAEP parameters: digest {digest!r}, MGF {mgf!r}')
 
     private_key = load_private_key(keyfile, keyfile_password)
 
     cipher_value = base64.b64decode(''.join((encrypted_key.findtext(f'{{{ENC_NS}}}CipherData/{{{ENC_NS}}}CipherValue') or '').split()))
     try:
-        return private_key.decrypt(cipher_value, padding.OAEP(mgf=padding.MGF1(mgf()), algorithm=digest(), label=None))
+        return private_key.decrypt(cipher_value, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
     except ValueError:
         raise AS4Error('EBMS:0102', 'Session key decryption failed')
+
+
+def get_algorithm(element):
+    return element.get('Algorithm') if element is not None else None
 
 
 def gunzip(data, max_size):

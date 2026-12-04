@@ -21,6 +21,9 @@ SPIS_SCHEME = '0242'
 MLS_TO_PATTERN = re.compile(SPIS_SCHEME + r':(?P<main_id>[0-9]{6})(-MLS(\.\S{3,24})?)?', re.IGNORECASE)
 # Peppol AP certificate CN, the Seat ID, e.g. PDK000592. The last 6 digits are the SPIS Main ID.
 SEAT_ID_PATTERN = re.compile(r'P[A-Z]{2}(?P<main_id>[0-9]{6})')
+SBDH_NS = 'http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader'
+# Peppol Business Message Envelope 2.0.2 section 2.5: ISO 3166-1 alpha-2, "Other notations MUST NOT be used"
+COUNTRY_C1_PATTERN = re.compile(r'[A-Z0-9][A-Z0-9]')
 
 def split_tag(element):
     ns, tag = element.tag.lstrip('{').split('}')
@@ -34,8 +37,12 @@ def get_document_type_from_ubl(ubl, document_type_version=None):
 
     return root_ns + '::' + root_tag + '##' + ubl.findtext('./{*}CustomizationID') + '::' + document_type_version
 
-def validate_mls_options(mls_type, mls_to):
-    """Raise ValueError if the MLS options are not valid according to the Peppol MLS specification."""
+def validate_envelope_options(sender_country, mls_type, mls_to):
+    """Raise ValueError if a value for the SBDH BusinessScope is not valid: COUNTRY_C1 (Peppol Business Message
+    Envelope 2.0.2 section 2.5), MLS_TYPE and MLS_TO (Peppol MLS specification)."""
+    if sender_country is None or not COUNTRY_C1_PATTERN.fullmatch(sender_country):
+        raise ValueError(f"sender_country (COUNTRY_C1) must be an ISO 3166-1 alpha-2 code such as DK, got {sender_country!r}")
+
     if mls_type is not None and mls_type not in MLS_TYPES:
         raise ValueError(f"mls_type must be one of {MLS_TYPES}, got {mls_type!r}")
 
@@ -56,6 +63,14 @@ def validate_mls_to_matches_service_provider(mls_to, service_provider_id):
     if main_id != seat_id['main_id']:
         raise ValueError(f"mls_to {mls_to!r} must use the Main ID {seat_id['main_id']} of the sending certificate {service_provider_id}")
 
+def check_not_in_envelope(document):
+    """Peppol Business Message Envelope 2.0.2 section 2.2: an envelope MUST NOT contain another envelope."""
+    # By local name: the SBDH built in memory by wrap_ubl_in_peppol_standard_business_document_header has no
+    # namespace until it is serialised
+    if etree.QName(document).localname == 'StandardBusinessDocument':
+        raise ValueError("The document is already wrapped in an SBDH; an envelope must not contain another envelope")
+
+
 def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, document_type, process_type, sender_id, sender_country, receiver_id,
                                                          instance_identifier=None, mls_type=None, mls_to=None):
     """Wrap the UBL document in a Peppol SBDH.
@@ -68,7 +83,8 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
     ``mls_to`` optionally adds an MLS_TO scope: the SPIS participant id (``0242:...``) that MLS messages
     should be sent to. Must start with the sending Service Provider's Main ID.
     """
-    validate_mls_options(mls_type, mls_to)
+    check_not_in_envelope(ubl)
+    validate_envelope_options(sender_country, mls_type, mls_to)
 
     E = ElementMaker(nsmap={})
 
@@ -122,7 +138,7 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
             )
           )
 
-    business_doc = E("StandardBusinessDocument", header, ubl, xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader")
+    business_doc = E("StandardBusinessDocument", header, ubl, xmlns=SBDH_NS)
 
     return etree.tostring(business_doc), business_doc
 
@@ -223,9 +239,8 @@ def send_peppol_document(
     - ``as4_message_id``: the AS4 MessageId.
     - ``timestamp``: the AS4 MessageInfo/Timestamp, i.e. M1 for the MLS service level.
     """
-    validate_mls_options(mls_type, mls_to)
-
     document_xml = etree.fromstring(document_content)
+    check_not_in_envelope(document_xml)
     #print(etree.tostring(document_xml, pretty_print=True).decode())
 
     if sender_id is None:
@@ -236,6 +251,8 @@ def send_peppol_document(
         receiver_id = element.attrib.get('schemeID', '') + ':' + element.text
     if sender_country is None:
         sender_country = document_xml.findtext('./{*}AccountingSupplierParty/{*}Party/{*}PostalAddress/{*}Country/{*}IdentificationCode')
+        sender_country = sender_country.strip() if sender_country else None
+    validate_envelope_options(sender_country, mls_type, mls_to)
 
     sender_end_user = None
     element = document_xml.find('./{*}AccountingSupplierParty/{*}Party/{*}PartyIdentification/{*}ID')

@@ -77,6 +77,55 @@ def test_wrap_in_sbdh_generates_uuid_instance_identifier():
     assert str(uuid.UUID(instance_id)) == instance_id
 
 
+def wrap_invoice(sender_country='DK', document=None):
+    root = document if document is not None else etree.fromstring(SAMPLE_INVOICE.read_bytes())
+    return wrap_ubl_in_peppol_standard_business_document_header(
+        root, '2025-01-15T12:00:00+00:00', INVOICE_DOCUMENT_TYPE, INVOICE_PROCESS_TYPE,
+        '0096:PDK000592', sender_country, '9922:NGTBCNTRLP1001',
+    )
+
+
+@pytest.mark.parametrize('country', [None, '', 'dk', 'DNK', 'Denmark', ' DK'])
+def test_wrap_in_sbdh_rejects_country_c1_not_iso_alpha_2(country):
+    """Peppol Business Message Envelope 2.0.2 section 2.5: COUNTRY_C1 MUST be provided as ISO 3166-1
+    alpha-2, and other notations MUST NOT be used."""
+    with pytest.raises(ValueError, match='COUNTRY_C1'):
+        wrap_invoice(sender_country=country)
+
+
+@pytest.mark.parametrize('country', ['DK', '1A'])
+def test_wrap_in_sbdh_accepts_country_c1(country):
+    wrap_invoice(sender_country=country)
+
+
+def test_wrap_in_sbdh_rejects_document_already_in_an_envelope():
+    """Peppol Business Message Envelope 2.0.2 section 2.2: an envelope MUST NOT contain another envelope."""
+    _, sbdh = wrap_invoice()
+    with pytest.raises(ValueError, match='already wrapped in an SBDH'):
+        wrap_invoice(document=sbdh)
+
+
+def test_send_rejects_document_already_in_an_envelope():
+    _, sbdh = wrap_invoice()
+    with patch('peppol_py.sender.get_service_info_for_participant_from_smp') as smp:
+        with pytest.raises(ValueError, match='already wrapped in an SBDH'):
+            send_peppol_document(etree.tostring(sbdh), 'key.pem', '', 'cert.pem',
+                                 sender_id='0096:PDK000592', receiver_id='9922:NGTBCNTRLP1001', sender_country='DK')
+    smp.assert_not_called()
+
+
+def test_send_strips_whitespace_around_country_from_invoice():
+    content = SAMPLE_INVOICE.read_bytes()
+    root = etree.fromstring(content)
+    country = root.find('./{*}AccountingSupplierParty/{*}Party/{*}PostalAddress/{*}Country/{*}IdentificationCode')
+    country.text = f' {country.text}\n'
+    with patch('peppol_py.sender.get_service_info_for_participant_from_smp',
+               side_effect=make_sendpeppol_error('not found', 'not-found-in-smp')):
+        with pytest.raises(SendPeppolError) as e:
+            send_peppol_document(etree.tostring(root), 'key.pem', '', 'cert.pem')
+    assert e.value.code == 'not-found-in-smp'  # got past the envelope validation
+
+
 # --- send_peppol_document error handling -------------------------------------
 
 def test_send_raises_on_smp_not_found():

@@ -37,17 +37,27 @@ def get_document_type_from_ubl(ubl, document_type_version=None):
 
     return root_ns + '::' + root_tag + '##' + ubl.findtext('./{*}CustomizationID') + '::' + document_type_version
 
-def validate_envelope_options(sender_country, mls_type, mls_to):
-    """Raise ValueError if a value for the SBDH BusinessScope is not valid: COUNTRY_C1 (Peppol Business Message
-    Envelope 2.0.2 section 2.5), MLS_TYPE and MLS_TO (Peppol MLS specification)."""
+def invalid_document(message):
+    """A problem with the document itself: sending it again will not help."""
+    return make_sendpeppol_error(message, 'invalid-document', temporary=False)
+
+def validate_sender_country(sender_country):
+    """Raise ValueError if COUNTRY_C1 is not valid (Peppol Business Message Envelope 2.0.2 section 2.5)."""
     if sender_country is None or not COUNTRY_C1_PATTERN.fullmatch(sender_country):
         raise ValueError(f"sender_country (COUNTRY_C1) must be an ISO 3166-1 alpha-2 code such as DK, got {sender_country!r}")
 
+def validate_mls_options(mls_type, mls_to):
+    """Raise ValueError if MLS_TYPE or MLS_TO is not valid (Peppol MLS specification)."""
     if mls_type is not None and mls_type not in MLS_TYPES:
         raise ValueError(f"mls_type must be one of {MLS_TYPES}, got {mls_type!r}")
 
     if mls_to is not None and not MLS_TO_PATTERN.fullmatch(mls_to):
         raise ValueError(f"mls_to must be {SPIS_SCHEME}:<Main ID> or {SPIS_SCHEME}:<Main ID>-MLS[.<suffix>], got {mls_to!r}")
+
+def validate_envelope_options(sender_country, mls_type, mls_to):
+    """Raise ValueError if a value for the SBDH BusinessScope is not valid: COUNTRY_C1, MLS_TYPE or MLS_TO."""
+    validate_sender_country(sender_country)
+    validate_mls_options(mls_type, mls_to)
 
 def validate_mls_to_matches_service_provider(mls_to, service_provider_id):
     """C3 ignores an MLS_TO that does not belong to the sending Service Provider (SPOG on MLS 5.1),
@@ -147,10 +157,14 @@ def get_common_name_from_certificate(cert):
     import asn1crypto.x509
 
     cert_type_name, cert_headers, cert_der_bytes = asn1crypto.pem.unarmor(cert)
-    assert cert_type_name == 'CERTIFICATE'
+    if cert_type_name != 'CERTIFICATE':
+        raise ValueError(f"Expected a PEM CERTIFICATE, got {cert_type_name}")
     parsed_cert = asn1crypto.x509.Certificate.load(cert_der_bytes)
 
-    return parsed_cert.subject.native['common_name']
+    common_name = parsed_cert.subject.native.get('common_name')
+    if not common_name:
+        raise ValueError("The certificate has no subject common name")
+    return common_name
 
 def validate_certificate(cert, test):
     import asn1crypto.pem
@@ -178,6 +192,35 @@ def validate_certificate(cert, test):
         extended_key_usage={"client_auth"},
         extended_optional=False,
     )
+
+def check_receiver_certificate(receiver_cert, test_environment):
+    """Validate the receiver certificate from the SMP and return its common name. Raises SendPeppolError:
+    ``invalid-receiver-certificate`` (permanent) if it is not a valid, unrevoked Peppol AP certificate, and
+    ``server-error`` (temporary) if its revocation status could not be determined right now."""
+    from certvalidator.errors import PathError, ValidationError
+
+    try:
+        validate_certificate(receiver_cert, test_environment)
+        return get_common_name_from_certificate(receiver_cert)
+    except OSError as e:
+        # hard-fail revocation mode: the OCSP responder or CRL could not be fetched
+        raise make_sendpeppol_error(f"Could not check the revocation status of the receiver certificate: {e}",
+                                    'server-error', temporary=True)
+    except ValidationError as e:
+        # The OCSP/CRL answer could not be used, e.g. a stale response. certvalidator has no
+        # exception class for this. Revoked, expired and untrusted certificates raise other messages.
+        if 'revocation checks failed' in str(e):
+            raise make_sendpeppol_error(f"Could not check the revocation status of the receiver certificate: {e}",
+                                        'server-error', temporary=True)
+        raise make_sendpeppol_error(f"Invalid receiver certificate: {e}", 'invalid-receiver-certificate', temporary=False)
+    except (PathError, ValueError, TypeError) as e:
+        raise make_sendpeppol_error(f"Invalid receiver certificate: {e}", 'invalid-receiver-certificate', temporary=False)
+
+def get_participant_id(document_xml, party):
+    element = document_xml.find(f"./{{*}}{party}/{{*}}Party/{{*}}EndpointID")
+    if element is None or not element.text or not element.get('schemeID'):
+        raise invalid_document(f"{party}/Party/EndpointID with a schemeID is required")
+    return element.get('schemeID') + ':' + element.text
 
 
 def send_peppol_document(
@@ -238,21 +281,53 @@ def send_peppol_document(
     - ``sbdh_instance_identifier``: the SBDH InstanceIdentifier, referenced by the MLS.
     - ``as4_message_id``: the AS4 MessageId.
     - ``timestamp``: the AS4 MessageInfo/Timestamp, i.e. M1 for the MLS service level.
+
+    Problems with this delivery raise :class:`SendPeppolError` with a ``code`` and ``temporary`` (worth retrying):
+
+    - ``invalid-document``: the document is not well-formed, is already in an SBDH, or lacks the EndpointIDs,
+      supplier country, CustomizationID or ProfileID. Not temporary.
+    - ``not-found-in-smp``, ``dns-error``: the receiver or its endpoint for this document type could not be found.
+    - ``invalid-receiver-certificate``: the certificate from the SMP is not a valid, unrevoked Peppol AP
+      certificate. Not temporary.
+    - ``server-error``: SMP, endpoint or revocation check (OCSP/CRL) failed or could not be reached.
+
+    Invalid arguments (``sender_country``, ``mls_type``, ``mls_to``) raise ``ValueError``, and an unreadable
+    ``keyfile`` or ``certfile`` raises the underlying exception: these are configuration errors that would
+    affect every document.
     """
-    document_xml = etree.fromstring(document_content)
-    check_not_in_envelope(document_xml)
-    #print(etree.tostring(document_xml, pretty_print=True).decode())
+    # Invalid arguments are programming or configuration errors: ValueError
+    validate_mls_options(mls_type, mls_to)
+    if sender_country is not None:
+        validate_sender_country(sender_country)
+
+    # Problems with the document: SendPeppolError 'invalid-document'
+    try:
+        document_xml = etree.fromstring(document_content)
+    except etree.XMLSyntaxError as e:
+        raise invalid_document(f"The document is not well-formed XML: {e}")
+    try:
+        check_not_in_envelope(document_xml)
+    except ValueError as e:
+        raise invalid_document(str(e))
 
     if sender_id is None:
-        element = document_xml.find("./{*}AccountingSupplierParty/{*}Party/{*}EndpointID")
-        sender_id = element.attrib.get('schemeID', '') + ':' + element.text
+        sender_id = get_participant_id(document_xml, 'AccountingSupplierParty')
     if receiver_id is None:
-        element = document_xml.find("./{*}AccountingCustomerParty/{*}Party/{*}EndpointID")
-        receiver_id = element.attrib.get('schemeID', '') + ':' + element.text
+        receiver_id = get_participant_id(document_xml, 'AccountingCustomerParty')
     if sender_country is None:
         sender_country = document_xml.findtext('./{*}AccountingSupplierParty/{*}Party/{*}PostalAddress/{*}Country/{*}IdentificationCode')
         sender_country = sender_country.strip() if sender_country else None
-    validate_envelope_options(sender_country, mls_type, mls_to)
+        try:
+            validate_sender_country(sender_country)
+        except ValueError as e:
+            raise invalid_document(f"Supplier country: {e}")
+
+    customization_id = document_xml.findtext('./{*}CustomizationID')
+    if not customization_id or (document_type_version is None and ':' not in customization_id):
+        raise invalid_document(f"CustomizationID is missing or has no version: {customization_id!r}")
+    process_type = document_xml.findtext('./{*}ProfileID')
+    if not process_type:
+        raise invalid_document("ProfileID is missing")
 
     sender_end_user = None
     element = document_xml.find('./{*}AccountingSupplierParty/{*}Party/{*}PartyIdentification/{*}ID')
@@ -260,7 +335,6 @@ def send_peppol_document(
         sender_end_user = element.attrib.get('schemeID', '') + ':' + element.text
 
     document_type = get_document_type_from_ubl(document_xml, document_type_version=document_type_version)
-    process_type = document_xml.findtext('./{*}ProfileID')
 
     utc_timestamp = datetime.datetime.now(tz=datetime.timezone.utc).replace(microsecond=0).isoformat()
 
@@ -284,8 +358,7 @@ def send_peppol_document(
     service_provider_id = get_common_name_from_certificate(sender_cert)
     validate_mls_to_matches_service_provider(mls_to, service_provider_id)
 
-    validate_certificate(receiver_cert, test_environment)
-    to_party_id = get_common_name_from_certificate(receiver_cert)
+    to_party_id = check_receiver_certificate(receiver_cert, test_environment)
 
     stats = {
         'timestamp': utc_timestamp,

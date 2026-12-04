@@ -4,19 +4,23 @@ Unit tests for send_peppol_document and its helpers.
 These tests mock the network and crypto layers so they run without real
 certificates or a live Peppol network.
 """
+import urllib.error
 import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from certvalidator.errors import PathBuildingError, PathValidationError, RevokedError
 from lxml import etree
 
 from peppol_py import send_peppol_document, SendPeppolError
 from peppol_py.exception import make_sendpeppol_error
 from peppol_py.sender import (
+    check_receiver_certificate,
     get_document_type_from_ubl,
     wrap_ubl_in_peppol_standard_business_document_header,
 )
+from tests.test_as4_receiver import make_access_point
 
 TESTS_DIR = Path(__file__).parent
 SAMPLE_INVOICE = TESTS_DIR / 'data' / 'invoice.xml'
@@ -108,9 +112,11 @@ def test_wrap_in_sbdh_rejects_document_already_in_an_envelope():
 def test_send_rejects_document_already_in_an_envelope():
     _, sbdh = wrap_invoice()
     with patch('peppol_py.sender.get_service_info_for_participant_from_smp') as smp:
-        with pytest.raises(ValueError, match='already wrapped in an SBDH'):
+        with pytest.raises(SendPeppolError, match='already wrapped in an SBDH') as e:
             send_peppol_document(etree.tostring(sbdh), 'key.pem', '', 'cert.pem',
                                  sender_id='0096:PDK000592', receiver_id='9922:NGTBCNTRLP1001', sender_country='DK')
+    assert e.value.code == 'invalid-document'
+    assert e.value.temporary is False
     smp.assert_not_called()
 
 
@@ -227,3 +233,73 @@ def test_send_temporary_server_error_propagates(tmp_path):
     assert exc_info.value.code == 'server-error'
     assert exc_info.value.temporary is True
     assert exc_info.value.endpoint['status_code'] == 500
+
+
+# --- invalid documents and arguments -------------------------------------------
+
+def changed_invoice(path, attribute=None, text=None):
+    """The sample invoice with the element at path removed, or its attribute removed, or its text replaced."""
+    root = etree.fromstring(SAMPLE_INVOICE.read_bytes())
+    element = root.find(path)
+    if text is not None:
+        element.text = text
+    elif attribute:
+        del element.attrib[attribute]
+    else:
+        element.getparent().remove(element)
+    return etree.tostring(root)
+
+
+SUPPLIER_ENDPOINT = './{*}AccountingSupplierParty/{*}Party/{*}EndpointID'
+SUPPLIER_COUNTRY = './{*}AccountingSupplierParty/{*}Party/{*}PostalAddress/{*}Country/{*}IdentificationCode'
+
+
+@pytest.mark.parametrize('document', [
+    b'<Invoice>',
+    changed_invoice(SUPPLIER_ENDPOINT),
+    changed_invoice(SUPPLIER_ENDPOINT, attribute='schemeID'),
+    changed_invoice(SUPPLIER_COUNTRY, text='Denmark'),
+    changed_invoice('./{*}ProfileID'),
+], ids=['not-well-formed', 'no-endpoint', 'no-scheme', 'invalid-country', 'no-profile-id'])
+def test_send_reports_invalid_document(document):
+    with patch('peppol_py.sender.get_service_info_for_participant_from_smp') as smp:
+        with pytest.raises(SendPeppolError) as exc_info:
+            send_peppol_document(document, 'key.pem', '', 'cert.pem')
+    assert (exc_info.value.code, exc_info.value.temporary) == ('invalid-document', False)
+    smp.assert_not_called()
+
+
+@pytest.mark.parametrize('kwargs', [{'sender_country': 'Denmark'}, {'mls_type': 'SOMETIMES'}])
+def test_send_raises_value_error_for_invalid_arguments(kwargs):
+    with pytest.raises(ValueError):
+        send_peppol_document(SAMPLE_INVOICE.read_bytes(), 'key.pem', '', 'cert.pem', **kwargs)
+
+
+# --- receiver certificate ------------------------------------------------------
+
+@pytest.mark.parametrize('error, code, temporary', [
+    (urllib.error.URLError('connection refused'), 'server-error', True),
+    (PathValidationError('The path could not be validated because the end-entity certificate revocation '
+                         'checks failed: OCSP response is too old'), 'server-error', True),
+    (RevokedError('The end-entity certificate was revoked'), 'invalid-receiver-certificate', False),
+    (PathValidationError('The end-entity certificate expired 2026-01-01'), 'invalid-receiver-certificate', False),
+    (PathBuildingError('Unable to build a validation path'), 'invalid-receiver-certificate', False),
+], ids=['ocsp-unreachable', 'stale-ocsp-response', 'revoked', 'expired', 'untrusted'])
+def test_receiver_certificate_errors(error, code, temporary):
+    with patch('peppol_py.sender.validate_certificate', side_effect=error):
+        with pytest.raises(SendPeppolError) as exc_info:
+            check_receiver_certificate(FAKE_RECEIVER_CERT, True)
+    assert (exc_info.value.code, exc_info.value.temporary) == (code, temporary)
+
+
+def test_send_rejects_receiver_certificate_not_issued_by_peppol(tmp_path):
+    # Not mocked: certvalidator finds no path to the Peppol truststore, without any network access
+    sender = make_access_point(tmp_path, 'PDK000592')
+    receiver = make_access_point(tmp_path, 'PNO000063')
+    with patch('peppol_py.sender.get_service_info_for_participant_from_smp',
+               return_value=('peppol-transport-as4-v2_0', 'https://as4.example.com', receiver.cert)), \
+         patch('peppol_py.sender.post_edelivery_as4_document') as post:
+        with pytest.raises(SendPeppolError) as exc_info:
+            send_peppol_document(SAMPLE_INVOICE.read_bytes(), sender.keyfile, '', sender.certfile)
+    assert (exc_info.value.code, exc_info.value.temporary) == ('invalid-receiver-certificate', False)
+    post.assert_not_called()

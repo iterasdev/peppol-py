@@ -51,13 +51,15 @@ def test_warnings_excluded_by_default():
 # Endpoint ID text is validated against the scheme by the Schematron (e.g. 0184 requires
 # 'DK' prefix + 8 digits, 0192 requires a 9-digit mod11 number), so real IDs are needed.
 # Some countries (DK via DK-R-014, IS via IS-R-002) additionally require that
-# PartyLegalEntity/CompanyID carries a matching schemeID attribute.
+# PartyLegalEntity/CompanyID carries a matching schemeID attribute, and SE (SE-R-003,
+# SE-R-004, SE-R-013) checks that it is a valid Swedish organisation number.
+# 0212 (FI:YT) is no longer an Electronic Address Scheme, so FI uses 0216 (OVT code).
 COUNTRY_CASES = [
     ('0184', 'DK35681558', 'DK', '0088', '5798009811578', '0184'),  # DK:CVR sender, GLN receiver
     ('0192', '931540939',  'NO', '0192', '931540939',      None),    # NO:ORGNR sender and receiver
-    ('0007', '2120000142', 'SE', '0007', '2120000142',     None),    # SE:ORGNR sender and receiver
+    ('0007', '2120000142', 'SE', '0007', '2120000142',     '0007'),  # SE:ORGNR sender and receiver
     ('0196', '123456',     'IS', '0088', '5798009811578',  '0196'),  # IS:KT sender, GLN receiver
-    ('0212', '0118950-3',  'FI', '0212', '2914526-2',      None),    # FI:YT sender and receiver
+    ('0216', '003701189503', 'FI', '0216', '003729145262', None),    # FI:OVT2 sender and receiver
 ]
 
 

@@ -209,9 +209,7 @@ def generate_key_info_with_security_token(E, ns, security_token):
                { ns('wsse', 'TokenType'): security_token.get('ValueType') }))
 
 def generate_binary_security_token_xml(E, ns, cert, identifier):
-    import asn1crypto.pem
-
-    type_name, headers, der_bytes = asn1crypto.pem.unarmor(cert)
+    der_bytes = x509.load_pem_x509_certificate(cert).public_bytes(serialization.Encoding.DER)
     b64_cert = base64.b64encode(der_bytes).decode('utf-8')
 
     return E(ns('wsse', 'BinarySecurityToken'), b64_cert,

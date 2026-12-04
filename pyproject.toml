@@ -20,7 +20,6 @@ dependencies = [
     # if this some day stops working due to a dependency release.
     "requests", # tested with 2.32.5
     "lxml", # tested with 6.0.1
-    "asn1crypto", # tested with 1.5.1
     "certvalidator", # tested with 0.11.1
     "saxonche", # tested with 12.9.0
     "dnspython==2.*", # tested with 2.8.0

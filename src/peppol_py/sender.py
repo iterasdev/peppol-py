@@ -3,6 +3,9 @@ import re
 import uuid
 from pathlib import Path
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.x509.oid import NameOID
 from lxml import etree
 from lxml.builder import ElementMaker
 
@@ -153,21 +156,13 @@ def wrap_ubl_in_peppol_standard_business_document_header(ubl, utc_timestamp, doc
     return etree.tostring(business_doc), business_doc
 
 def get_common_name_from_certificate(cert):
-    import asn1crypto.pem
-    import asn1crypto.x509
-
-    cert_type_name, cert_headers, cert_der_bytes = asn1crypto.pem.unarmor(cert)
-    if cert_type_name != 'CERTIFICATE':
-        raise ValueError(f"Expected a PEM CERTIFICATE, got {cert_type_name}")
-    parsed_cert = asn1crypto.x509.Certificate.load(cert_der_bytes)
-
-    common_name = parsed_cert.subject.native.get('common_name')
-    if not common_name:
+    parsed_cert = x509.load_pem_x509_certificate(cert)
+    common_names = parsed_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    if not common_names or not common_names[0].value:
         raise ValueError("The certificate has no subject common name")
-    return common_name
+    return common_names[0].value
 
 def validate_certificate(cert, test):
-    import asn1crypto.pem
     from certvalidator import ValidationContext, CertificateValidator
 
     certfolder = Path(__file__).parent / "data" / "certs"
@@ -178,8 +173,8 @@ def validate_certificate(cert, test):
         cabundle = certfolder / ('ap-test-truststore-g2-g3.pem' if test else 'ap-prod-truststore-g2-g3.pem')
     trust_roots = []
     with open(cabundle, 'rb') as f:
-        for _, _, der_bytes in asn1crypto.pem.unarmor(f.read(), multiple=True):
-            trust_roots.append(der_bytes)
+        for trust_root in x509.load_pem_x509_certificates(f.read()):
+            trust_roots.append(trust_root.public_bytes(serialization.Encoding.DER))
 
     context = ValidationContext(
         allow_fetching=True,

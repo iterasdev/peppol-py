@@ -30,10 +30,9 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
-import asn1crypto.pem
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature, InvalidTag
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from lxml import etree
@@ -389,7 +388,10 @@ def verify_and_decrypt(envelope, user_message, attachments, our_cert, keyfile, k
         raise AS4Error('EBMS:0103', 'Message is not signed')
 
     sender_cert_der = get_signing_certificate(envelope, signature)
-    sender_cert = asn1crypto.pem.armor('CERTIFICATE', sender_cert_der)
+    try:
+        sender_cert = x509.load_der_x509_certificate(sender_cert_der).public_bytes(serialization.Encoding.PEM)
+    except ValueError:
+        raise AS4Error('EBMS:0101', 'Invalid BinarySecurityToken')
 
     try:
         validate_sender_certificate(sender_cert)
